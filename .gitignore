@@ -1,0 +1,9 @@
+/target/
+/tablet-driver.exe
+/settings.json
+/plugins/
+/bridge/
+otd-bridge/*/bin/
+otd-bridge/*/obj/
+*.pdb
+*.log
