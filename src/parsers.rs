@@ -9,6 +9,8 @@ pub enum ParsedReport {
         btn2: bool,
         eraser: bool,
         near_proximity: bool,
+        /// Normalized hover height (0 = touching/closest, 63 = max hover), if reported by hardware.
+        hover_distance: Option<u8>,
     },
     OutOfRange,
     Ignore,
@@ -155,6 +157,7 @@ fn parse_intuos(r: &[u8]) -> ParsedReport {
             btn2: bit(r[1], 2),
             eraser: bit(r[1], 3),
             near_proximity: bit(r[1], 7),
+            hover_distance: Some(63u8.saturating_sub(r[8].min(63))),
         }
     } else if r[1] == 0x80 {
         ParsedReport::OutOfRange
@@ -187,6 +190,7 @@ fn parse_intuos_v1(r: &[u8]) -> ParsedReport {
             btn2: bit(r[1], 2),
             eraser: false,
             near_proximity: bit(r[1], 6),
+            hover_distance: None,
         }
     } else {
         ParsedReport::Ignore
@@ -214,6 +218,7 @@ fn parse_intuos_v2(r: &[u8]) -> ParsedReport {
             btn2: bit(r[1], 2),
             eraser: bit(r[1], 3),
             near_proximity: bit(r[1], 6),
+            hover_distance: None,
         }
     } else {
         ParsedReport::Ignore
@@ -241,6 +246,7 @@ fn parse_intuos_v3(r: &[u8]) -> ParsedReport {
             btn2: bit(r[1], 2),
             eraser: bit(r[1], 3),
             near_proximity: bit(r[1], 6),
+            hover_distance: None,
         }
     } else {
         ParsedReport::Ignore
@@ -268,6 +274,7 @@ fn parse_intuos_pro(r: &[u8]) -> ParsedReport {
             btn2: bit(r[1], 2),
             eraser: false,
             near_proximity: bit(r[1], 6),
+            hover_distance: None,
         }
     } else {
         ParsedReport::Ignore
@@ -292,6 +299,7 @@ fn parse_bamboo(r: &[u8]) -> ParsedReport {
             btn2: bit(r[1], 2),
             eraser: bit(r[1], 3),
             near_proximity: bit(r[1], 7),
+        hover_distance: None,
         }
     } else {
         ParsedReport::Ignore
@@ -320,6 +328,7 @@ fn parse_xp_pen(r: &[u8]) -> ParsedReport {
             btn2: bit(r[1], 2),
             eraser: bit(r[1], 3),
             near_proximity: true,
+            hover_distance: None,
         }
     } else {
         ParsedReport::Ignore
@@ -347,6 +356,7 @@ fn parse_xp_pen_gen2(r: &[u8]) -> ParsedReport {
                 btn2: bit(r[1], 2),
                 eraser: bit(r[1], 3),
                 near_proximity: true,
+            hover_distance: None,
             }
         }
         _ => ParsedReport::Ignore,
@@ -370,6 +380,7 @@ fn parse_xp_pen_offset_pressure(r: &[u8]) -> ParsedReport {
             btn2: bit(r[1], 2),
             eraser: bit(r[1], 3),
             near_proximity: true,
+            hover_distance: None,
         }
     } else {
         ParsedReport::Ignore
@@ -403,6 +414,7 @@ fn parse_uclogic(r: &[u8]) -> ParsedReport {
         btn2: bit(r[1], 2),
         eraser: false,
         near_proximity: bit(r[1], 7),
+        hover_distance: None,
     }
 }
 
@@ -428,6 +440,7 @@ fn parse_uclogic_v1(r: &[u8]) -> ParsedReport {
         btn2: bit(r[1], 2),
         eraser: false,
         near_proximity: bit(r[1], 7),
+        hover_distance: None,
     }
 }
 
@@ -453,6 +466,7 @@ fn parse_uclogic_v2(r: &[u8]) -> ParsedReport {
         btn2: bit(r[1], 2),
         eraser: false,
         near_proximity: bit(r[1], 7),
+        hover_distance: None,
     }
 }
 
@@ -476,6 +490,7 @@ fn parse_inspiroy(r: &[u8]) -> ParsedReport {
                 btn2: bit(r[1], 2),
                 eraser: false,
                 near_proximity: true,
+            hover_distance: None,
             }
         }
         _ => ParsedReport::Ignore,
@@ -499,6 +514,7 @@ fn parse_veikk(r: &[u8]) -> ParsedReport {
             btn2: bit(r[2], 2),
             eraser: false,
             near_proximity: true,
+            hover_distance: None,
         }
     } else {
         ParsedReport::Ignore
@@ -526,6 +542,7 @@ fn parse_veikk_v1(r: &[u8]) -> ParsedReport {
             btn2: bit(r[2], 2),
             eraser: false,
             near_proximity: true,
+            hover_distance: None,
         }
     } else {
         ParsedReport::Ignore
@@ -546,5 +563,6 @@ fn parse_generic_tablet(r: &[u8]) -> ParsedReport {
         btn2: bit(r[1], 2),
         eraser: false,
         near_proximity: bit(r[1], 7) || bit(r[1], 6) || bit(r[1], 5),
+        hover_distance: None,
     }
 }

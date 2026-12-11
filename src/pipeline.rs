@@ -1,5 +1,6 @@
 use crate::config::UserConfig;
 use crate::input::{enumerate_monitors, get_virtual_desktop, MonitorInfo, VirtualDesktop};
+use crate::overlay::{OverlayHub, OverlaySource};
 use crate::plugin_host::PluginHost;
 use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
@@ -10,11 +11,98 @@ pub const STABILITY_GRID_W: usize = 48;
 pub const STABILITY_GRID_H: usize = 30;
 pub const STABILITY_GRID_LEN: usize = STABILITY_GRID_W * STABILITY_GRID_H;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DropSeverity {
+    Critical,
+    Warning,
+    Info,
+}
+
+#[derive(Debug, Clone)]
+pub struct DropSpotEntry {
+    pub bucket_x: i32,
+    pub bucket_y: i32,
+    pub x_mm: f32,
+    pub y_mm: f32,
+    pub count: u32,
+    pub max_dt_ms: f32,
+    pub baseline_ms: f32,
+}
+
+impl DropSpotEntry {
+    pub fn severity(&self) -> DropSeverity {
+        if self.count >= 4 {
+            DropSeverity::Critical
+        } else if self.count >= 2 || self.max_dt_ms >= self.baseline_ms.max(0.5) * 3.0 {
+            DropSeverity::Warning
+        } else {
+            DropSeverity::Info
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DropLog {
+    pub spots: Vec<DropSpotEntry>,
+    pub total_drops: u32,
+}
+
+impl DropLog {
+    pub fn record_drop(&mut self, x_mm: f32, y_mm: f32, dt_ms: f32, baseline_ms: f32) {
+        self.total_drops = self.total_drops.saturating_add(1);
+        let bx = (x_mm / 8.0).floor() as i32;
+        let by = (y_mm / 8.0).floor() as i32;
+        if let Some(spot) = self
+            .spots
+            .iter_mut()
+            .find(|s| s.bucket_x == bx && s.bucket_y == by)
+        {
+            let c = spot.count as f32;
+            spot.x_mm = (spot.x_mm * c + x_mm) / (c + 1.0);
+            spot.y_mm = (spot.y_mm * c + y_mm) / (c + 1.0);
+            spot.count = spot.count.saturating_add(1);
+            if dt_ms > spot.max_dt_ms {
+                spot.max_dt_ms = dt_ms;
+            }
+            spot.baseline_ms = baseline_ms;
+        } else {
+            if self.spots.len() >= 48 {
+                if let Some(pos) = self
+                    .spots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.count)
+                    .map(|(i, _)| i)
+                {
+                    self.spots.remove(pos);
+                }
+            }
+            self.spots.push(DropSpotEntry {
+                bucket_x: bx,
+                bucket_y: by,
+                x_mm,
+                y_mm,
+                count: 1,
+                max_dt_ms: dt_ms,
+                baseline_ms,
+            });
+        }
+        self.spots
+            .sort_by(|a, b| a.severity().cmp(&b.severity()).then(b.count.cmp(&a.count)));
+    }
+
+    pub fn clear(&mut self) {
+        self.spots.clear();
+        self.total_drops = 0;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StabilitySnapshot {
     pub intervals_ms: VecDeque<f32>,
     pub total_samples: u64,
     pub drops: u64,
+    pub baseline_ms: f32,
     pub avg_ms: f32,
     pub min_ms: f32,
     pub p99_ms: f32,
@@ -30,6 +118,7 @@ impl Default for StabilitySnapshot {
             intervals_ms: VecDeque::new(),
             total_samples: 0,
             drops: 0,
+            baseline_ms: 1.0,
             avg_ms: 0.0,
             min_ms: 0.0,
             p99_ms: 0.0,
@@ -46,6 +135,7 @@ impl StabilitySnapshot {
         self.intervals_ms.clear();
         self.total_samples = 0;
         self.drops = 0;
+        self.baseline_ms = 1.0;
         self.avg_ms = 0.0;
         self.min_ms = 0.0;
         self.p99_ms = 0.0;
@@ -60,6 +150,10 @@ impl StabilitySnapshot {
         }
     }
 
+    pub fn clear_saved(&mut self) {
+        self.saved_quality.fill(0);
+    }
+
     /// Returns 0 = untested, 1..=100 = quality score (100 = no drops, 1 = heavy drops).
     pub fn cell_quality(&self, idx: usize) -> u8 {
         let s = self.cell_samples[idx];
@@ -69,7 +163,8 @@ impl StabilitySnapshot {
         let d = self.cell_drops[idx];
         let drop_rate = d as f32 / s as f32;
         let avg_dt = self.cell_sum_ms[idx] / s as f32;
-        let jitter_pen = ((avg_dt - 1.05).max(0.0) * 60.0).min(40.0);
+        let base = self.baseline_ms.max(0.5);
+        let jitter_pen = (((avg_dt / base) - 1.05).max(0.0) * 60.0).min(40.0);
         let drop_pen = (drop_rate * 700.0).min(95.0);
         (100.0 - drop_pen - jitter_pen).clamp(1.0, 100.0) as u8
     }
@@ -81,7 +176,7 @@ impl StabilitySnapshot {
     }
 
     pub fn push(&mut self, dt_ms: f32, norm_x: f32, norm_y: f32) {
-        if dt_ms <= 0.05 || dt_ms > 25.0 {
+        if dt_ms <= 0.05 || dt_ms > 40.0 {
             return;
         }
         if self.intervals_ms.len() >= 180 {
@@ -89,20 +184,6 @@ impl StabilitySnapshot {
         }
         self.intervals_ms.push_back(dt_ms);
         self.total_samples += 1;
-        let is_drop = dt_ms > 1.8;
-        if is_drop {
-            self.drops += 1;
-        }
-
-        // Update 48x30 2D tablet surface quality heatmap cell
-        let gx = ((norm_x.clamp(0.0, 0.9999)) * STABILITY_GRID_W as f32) as usize;
-        let gy = ((norm_y.clamp(0.0, 0.9999)) * STABILITY_GRID_H as f32) as usize;
-        let idx = gy * STABILITY_GRID_W + gx;
-        self.cell_samples[idx] = self.cell_samples[idx].saturating_add(1);
-        self.cell_sum_ms[idx] += dt_ms;
-        if is_drop {
-            self.cell_drops[idx] = self.cell_drops[idx].saturating_add(1);
-        }
 
         if !self.intervals_ms.is_empty() {
             let mut sum = 0.0f32;
@@ -116,10 +197,28 @@ impl StabilitySnapshot {
                 sorted.push(v);
             }
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let p25_idx = (sorted.len() / 4).min(sorted.len() - 1);
             let p99_idx = ((sorted.len() as f32 * 0.99) as usize).min(sorted.len() - 1);
+            self.baseline_ms = sorted[p25_idx].clamp(0.4, 20.0);
             self.avg_ms = sum / sorted.len() as f32;
             self.min_ms = min_v;
             self.p99_ms = sorted[p99_idx];
+        }
+
+        let drop_thresh = (self.baseline_ms * 1.75).max(1.5);
+        let is_drop = self.total_samples > 8 && dt_ms > drop_thresh && dt_ms < self.baseline_ms * 8.0;
+        if is_drop {
+            self.drops += 1;
+        }
+
+        // Update 48x30 2D tablet surface quality heatmap cell
+        let gx = ((norm_x.clamp(0.0, 0.9999)) * STABILITY_GRID_W as f32) as usize;
+        let gy = ((norm_y.clamp(0.0, 0.9999)) * STABILITY_GRID_H as f32) as usize;
+        let idx = gy * STABILITY_GRID_W + gx;
+        self.cell_samples[idx] = self.cell_samples[idx].saturating_add(1);
+        self.cell_sum_ms[idx] += dt_ms;
+        if is_drop {
+            self.cell_drops[idx] = self.cell_drops[idx].saturating_add(1);
         }
     }
 
@@ -167,7 +266,9 @@ impl StabilitySnapshot {
 #[derive(Debug, Clone)]
 pub struct ConnectedTabletInfo {
     pub name: String,
+    #[allow(dead_code)]
     pub vid: u16,
+    #[allow(dead_code)]
     pub pid: u16,
     pub width_mm: f32,
     pub height_mm: f32,
@@ -193,7 +294,6 @@ pub struct MappingSnapshot {
     pub tip_threshold: f32,
     pub enable_tip_click: bool,
     pub disable_pen_buttons: bool,
-    pub allow_other_monitors: bool,
     pub ac_enabled: bool,
     pub ac_min_cutoff: f32,
     pub ac_beta: f32,
@@ -202,6 +302,18 @@ pub struct MappingSnapshot {
     pub rs_extra_buffer_ms: f32,
     pub rs_prediction: f32,
     pub rs_auto_bypass: bool,
+    pub sg_enabled: bool,
+    pub sg_entry_skip: u8,
+    pub sg_max_jump_mm: f32,
+    pub dr_enabled: bool,
+    pub dr_trigger_ms: f32,
+    pub rf_enabled: bool,
+    pub rf_inner_r: f32,
+    pub rf_outer_r: f32,
+    pub rf_smoothing: f32,
+    pub overlay_active: bool,
+    pub overlay_area_only: bool,
+    pub overlay_show_pressure: bool,
     pub area_drop_alert: bool,
 }
 
@@ -246,7 +358,6 @@ impl MappingSnapshot {
             tip_threshold: cfg.tip_threshold.clamp(0.0, 1.0),
             enable_tip_click: cfg.enable_tip_click,
             disable_pen_buttons: cfg.disable_pen_buttons,
-            allow_other_monitors: cfg.allow_other_monitors,
             ac_enabled: cfg.anti_chatter.enabled,
             ac_min_cutoff: cfg.anti_chatter.min_cutoff.clamp(1.0, 150.0),
             ac_beta: cfg.anti_chatter.beta.clamp(0.0, 5.0),
@@ -255,11 +366,24 @@ impl MappingSnapshot {
             rs_extra_buffer_ms: cfg.resampler.extra_buffer_ms.clamp(0.0, 6.0),
             rs_prediction: cfg.resampler.prediction.clamp(0.0, 0.5),
             rs_auto_bypass: cfg.resampler.auto_bypass,
+            sg_enabled: cfg.spike_guard.enabled,
+            sg_entry_skip: cfg.spike_guard.entry_skip.min(4),
+            sg_max_jump_mm: cfg.spike_guard.max_jump_mm.clamp(10.0, 120.0),
+            dr_enabled: cfg.drop_rescue.enabled,
+            dr_trigger_ms: cfg.drop_rescue.trigger_ms.clamp(1.2, 4.0),
+            rf_enabled: cfg.radial_follow.enabled,
+            rf_inner_r: cfg.radial_follow.inner_radius_mm.clamp(0.0, 5.0),
+            rf_outer_r: cfg.radial_follow.outer_radius_mm.clamp(0.5, 15.0),
+            rf_smoothing: cfg.radial_follow.smoothing.clamp(0.05, 1.0),
+            overlay_active: cfg.overlay.installed && cfg.overlay.enabled,
+            overlay_area_only: cfg.overlay.active_area_only,
+            overlay_show_pressure: cfg.overlay.show_pressure,
             area_drop_alert: cfg.safe_zone.area_drop_alert,
         }
     }
 
     /// Maps raw tablet coordinates (0..max_x, 0..max_y) to screen pixel coordinates.
+    #[cfg(test)]
     #[inline(always)]
     pub fn map_raw_to_screen(
         &self,
@@ -301,8 +425,8 @@ impl MappingSnapshot {
         let sy_mm = height_mm / max_y.max(1.0);
         let inv_w = 1.0 / self.tablet_area_w.max(1.0);
         let inv_h = 1.0 / self.tablet_area_h.max(1.0);
-        let inv_vd_w = 65535.0 / (self.vd.width.max(1) as f32);
-        let inv_vd_h = 65535.0 / (self.vd.height.max(1) as f32);
+        let inv_vd_w = 65536.0 / (self.vd.width.max(1) as f32);
+        let inv_vd_h = 65536.0 / (self.vd.height.max(1) as f32);
 
         FastTransform {
             a: sx_mm * self.cos_rot * inv_w,
@@ -311,10 +435,12 @@ impl MappingSnapshot {
             c: sx_mm * self.sin_rot * inv_h,
             d: sy_mm * self.cos_rot * inv_h,
             ty: (-self.tablet_area_x * self.sin_rot - self.tablet_area_y * self.cos_rot) * inv_h + 0.5,
-            abs_scale_x: self.target_w * inv_vd_w,
-            abs_scale_y: self.target_h * inv_vd_h,
-            abs_off_x: (self.target_left - self.vd.left as f32) * inv_vd_w,
-            abs_off_y: (self.target_top - self.vd.top as f32) * inv_vd_h,
+            // Map [0, 1] strictly onto pixel centers [target_left + 0.5 .. target_left + target_w - 0.5]
+            // so the right/bottom edge never spills 1 pixel onto an adjacent monitor.
+            abs_scale_x: (self.target_w - 1.0).max(0.0) * inv_vd_w,
+            abs_scale_y: (self.target_h - 1.0).max(0.0) * inv_vd_h,
+            abs_off_x: (self.target_left - self.vd.left as f32 + 0.5) * inv_vd_w,
+            abs_off_y: (self.target_top - self.vd.top as f32 + 0.5) * inv_vd_h,
             sx_mm,
             sy_mm,
             inv_sx_mm: if sx_mm > 0.0 { 1.0 / sx_mm } else { 1.0 },
@@ -322,7 +448,6 @@ impl MappingSnapshot {
             tip_threshold_raw: (self.tip_threshold * max_pressure as f32).ceil() as u32,
             enable_tip_click: self.enable_tip_click,
             disable_pen_buttons: self.disable_pen_buttons,
-            allow_other_monitors: self.allow_other_monitors,
             ac_enabled: self.ac_enabled,
             ac_min_cutoff: self.ac_min_cutoff,
             ac_beta: self.ac_beta,
@@ -331,6 +456,21 @@ impl MappingSnapshot {
             rs_extra_buffer_ms: self.rs_extra_buffer_ms,
             rs_prediction: self.rs_prediction,
             rs_auto_bypass: self.rs_auto_bypass,
+            sg_enabled: self.sg_enabled,
+            sg_entry_skip: self.sg_entry_skip,
+            sg_max_jump_mm: self.sg_max_jump_mm,
+            dr_enabled: self.dr_enabled,
+            dr_trigger_ms: self.dr_trigger_ms,
+            rf_enabled: self.rf_enabled,
+            rf_inner_r: self.rf_inner_r,
+            rf_outer_r: self.rf_outer_r,
+            rf_smoothing: self.rf_smoothing,
+            overlay_active: self.overlay_active,
+            overlay_area_only: self.overlay_area_only,
+            overlay_show_pressure: self.overlay_show_pressure,
+            inv_max_x: 1.0 / max_x.max(1.0),
+            inv_max_y: 1.0 / max_y.max(1.0),
+            inv_max_pressure: 1.0 / (max_pressure.max(1) as f32),
             area_drop_alert: self.area_drop_alert,
         }
     }
@@ -356,7 +496,6 @@ pub struct FastTransform {
     pub tip_threshold_raw: u32,
     pub enable_tip_click: bool,
     pub disable_pen_buttons: bool,
-    pub allow_other_monitors: bool,
     pub ac_enabled: bool,
     pub ac_min_cutoff: f32,
     pub ac_beta: f32,
@@ -365,20 +504,40 @@ pub struct FastTransform {
     pub rs_extra_buffer_ms: f32,
     pub rs_prediction: f32,
     pub rs_auto_bypass: bool,
+    pub sg_enabled: bool,
+    pub sg_entry_skip: u8,
+    pub sg_max_jump_mm: f32,
+    pub dr_enabled: bool,
+    pub dr_trigger_ms: f32,
+    pub rf_enabled: bool,
+    pub rf_inner_r: f32,
+    pub rf_outer_r: f32,
+    pub rf_smoothing: f32,
+    pub overlay_active: bool,
+    pub overlay_area_only: bool,
+    pub overlay_show_pressure: bool,
+    pub inv_max_x: f32,
+    pub inv_max_y: f32,
+    pub inv_max_pressure: f32,
     pub area_drop_alert: bool,
 }
 
 impl FastTransform {
     #[inline(always)]
+    pub fn raw_to_norm_area(&self, raw_x: f32, raw_y: f32) -> (f32, f32) {
+        (
+            self.a * raw_x + self.b * raw_y + self.tx,
+            self.c * raw_x + self.d * raw_y + self.ty,
+        )
+    }
+
+    #[inline(always)]
     pub fn raw_to_abs(&self, raw_x: f32, raw_y: f32) -> (i32, i32, bool) {
         let raw_nx = self.a * raw_x + self.b * raw_y + self.tx;
         let raw_ny = self.c * raw_x + self.d * raw_y + self.ty;
         let in_area = (0.0..=1.0).contains(&raw_nx) && (0.0..=1.0).contains(&raw_ny);
-        let (nx, ny) = if self.allow_other_monitors {
-            (raw_nx, raw_ny)
-        } else {
-            (raw_nx.clamp(0.0, 1.0), raw_ny.clamp(0.0, 1.0))
-        };
+        let nx = raw_nx.clamp(0.0, 1.0);
+        let ny = raw_ny.clamp(0.0, 1.0);
         let dx = (self.abs_off_x + nx * self.abs_scale_x)
             .clamp(0.0, 65535.0)
             .round() as i32;
@@ -417,13 +576,18 @@ pub struct SharedState {
     pub cal_progress_pct: AtomicU32,
     pub cal_result: Mutex<Option<(f32, f32)>>,
 
-    /// Optional 1000Hz USB Stability Tester + in-game area drop alert counter
+    /// Polling stability tester + in-game active-area drop log + lifecycle event log
     pub diag_active: AtomicBool,
     pub stability: Mutex<StabilitySnapshot>,
-    pub pending_drop_alert_count: AtomicU32,
+    pub drop_log: Mutex<DropLog>,
+    pub event_log: Mutex<VecDeque<String>>,
+    pub spikes_blocked: AtomicU32,
+    pub gaps_filled: AtomicU32,
 
     /// Lazy .NET OTD plugin host (zero overhead when no plugins are active)
     pub plugin_host: Arc<PluginHost>,
+    /// Native Rust OBS overlay hub (0 ns when uninstalled/disabled)
+    pub overlay: Arc<OverlayHub>,
 }
 
 impl SharedState {
@@ -431,9 +595,10 @@ impl SharedState {
         let monitors = enumerate_monitors();
         let snapshot = MappingSnapshot::from_config(&config, &monitors);
         let plugin_host = Arc::new(PluginHost::new());
+        let overlay = OverlayHub::new(config.overlay.clone());
         let mut stability = StabilitySnapshot::default();
         stability.load_saved(&config.safe_zone.saved_quality_grid);
-        Arc::new(Self {
+        let st = Arc::new(Self {
             config: RwLock::new(config),
             monitors: RwLock::new(monitors),
             snapshot: RwLock::new(snapshot),
@@ -456,9 +621,56 @@ impl SharedState {
             cal_result: Mutex::new(None),
             diag_active: AtomicBool::new(false),
             stability: Mutex::new(stability),
-            pending_drop_alert_count: AtomicU32::new(0),
+            drop_log: Mutex::new(DropLog::default()),
+            event_log: Mutex::new(VecDeque::with_capacity(48)),
+            spikes_blocked: AtomicU32::new(0),
+            gaps_filled: AtomicU32::new(0),
             plugin_host,
-        })
+            overlay,
+        });
+        st.log_event(format!(
+            "Started v{} ({} display(s))",
+            env!("CARGO_PKG_VERSION"),
+            st.monitors.read().len()
+        ));
+        st.sync_overlay();
+        st
+    }
+
+    pub fn log_event(&self, msg: impl AsRef<str>) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let hh = (secs / 3600) % 24;
+        let mm = (secs / 60) % 60;
+        let ss = secs % 60;
+        let line = format!("[{:02}:{:02}:{:02}] {}", hh, mm, ss, msg.as_ref());
+        let mut log = self.event_log.lock();
+        if log.len() >= 40 {
+            log.pop_front();
+        }
+        log.push_back(line);
+    }
+
+    pub fn sync_overlay(&self) {
+        let cfg = self.config.read().clone();
+        let tab = self.connected_tablet.read().clone();
+        let (w_mm, h_mm, mapped) = if cfg.overlay.active_area_only {
+            (cfg.tablet_area.width.max(1.0), cfg.tablet_area.height.max(1.0), true)
+        } else if let Some(t) = tab {
+            (t.width_mm.max(1.0), t.height_mm.max(1.0), false)
+        } else {
+            (152.0, 95.0, false)
+        };
+        self.overlay.update_config(
+            cfg.overlay,
+            OverlaySource {
+                width_mm: w_mm,
+                height_mm: h_mm,
+                mapped,
+            },
+        );
     }
 
     pub fn update_snapshot(&self) {
@@ -467,6 +679,9 @@ impl SharedState {
         let snap = MappingSnapshot::from_config(&cfg, &mons);
         *self.snapshot.write() = snap;
         self.snapshot_version.fetch_add(1, Ordering::Release);
+        drop(cfg);
+        drop(mons);
+        self.sync_overlay();
     }
 
     pub fn refresh_monitors(&self) {

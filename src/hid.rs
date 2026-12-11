@@ -1,4 +1,7 @@
-use crate::filter::{AutoCalibrator, OneEuroFilter, TemporalResampler};
+use crate::filter::{
+    AutoCalibrator, DropGapRescue, OneEuroFilter, RadialFollowFilter, SpikeGuard,
+    TemporalResampler,
+};
 use crate::input::MouseInjector;
 use crate::parsers::{ParsedReport, ParserKind};
 use crate::pipeline::{ConnectedTabletInfo, SharedState};
@@ -176,6 +179,10 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
         };
         *state.connected_tablet.write() = Some(info.clone());
         state.is_connected.store(true, Ordering::Release);
+        state.log_event(format!(
+            "Connected: {} (VID {:04X} PID {:04X}, {:.0}x{:.0} mm)",
+            info.name, info.vid, info.pid, info.width_mm, info.height_mm
+        ));
 
         // Notify OTD plugin bridge of tablet dimensions if loaded
         state.plugin_host.set_tablet_specs(
@@ -205,13 +212,18 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
         let mut last_filter_qpc = 0i64;
         let mut last_diag_qpc = 0i64;
         let mut last_alert_pkt_qpc = 0i64;
-        let mut alert_win_start_qpc = 0i64;
-        let mut alert_win_drops = 0u32;
-        let mut last_alert_sent_qpc = 0i64;
+        let mut alert_base_ms = 0.0f32;
+        let mut alert_stable_pkts = 0u32;
+        let mut alert_prev_click = (false, false, false);
         let mut ema_hz = 0.0f64;
         let mut report_count_window = 0u32;
         let mut window_start_qpc = qpc_now();
         let mut one_euro = OneEuroFilter::new();
+        let mut spike_guard = SpikeGuard::new();
+        let mut radial_follow = RadialFollowFilter::new();
+        let mut drop_rescue = DropGapRescue::new();
+        let mut last_sg_qpc = 0i64;
+        let mut last_rf_qpc = 0i64;
         let mut resampler = TemporalResampler::new();
         let mut next_rs_tick_qpc = 0i64;
         let mut last_rs_pkt_qpc = 0i64;
@@ -249,6 +261,10 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
             let rs_active = fast.rs_enabled && !rs_bypassed;
             let rs_pacing = rs_active
                 && resampler.len() >= 2
+                && !state.diag_active.load(Ordering::Relaxed);
+            let dr_armed = fast.dr_enabled
+                && !rs_pacing
+                && drop_rescue.is_armed()
                 && !state.diag_active.load(Ordering::Relaxed);
 
             if !read_pending {
@@ -293,6 +309,17 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                                 0u32
                             } else {
                                 (rem_ms.floor() as u32).clamp(1, 8)
+                            }
+                        } else if dr_armed {
+                            let now_sec = qpc_now() as f64 / qpc_freq_f64;
+                            let rem_ms = (drop_rescue.last_t()
+                                + fast.dr_trigger_ms as f64 * 0.001
+                                - now_sec)
+                                * 1000.0;
+                            if rem_ms <= 0.25 {
+                                0u32
+                            } else {
+                                (rem_ms.ceil() as u32).clamp(1, 4)
                             }
                         } else {
                             200u32
@@ -346,11 +373,23 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                                         std::hint::spin_loop();
                                     }
                                 }
+                            } else if dr_armed {
+                                let now_sec = now as f64 / qpc_freq_f64;
+                                if let Some((rx, ry)) =
+                                    drop_rescue.try_rescue(now_sec, fast.dr_trigger_ms)
+                                {
+                                    let (rdx, rdy, _) = fast.raw_to_abs(rx, ry);
+                                    injector.send_abs(rdx, rdy, rs_want_left, rs_want_right);
+                                    state.gaps_filled.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                             if (now - last_report_qpc) as f64 / qpc_freq_f64 > 0.25 {
                                 state.polling_hz_x10.store(0, Ordering::Relaxed);
                                 state.pen_in_range.store(false, Ordering::Relaxed);
                                 resampler.reset();
+                                drop_rescue.reset();
+                                spike_guard.reset();
+                                radial_follow.reset();
                             }
                             continue;
                         }
@@ -362,6 +401,7 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
             };
 
             if !got_data || bytes_read == 0 {
+                state.log_event(format!("Disconnected: {}", info.name));
                 break;
             }
 
@@ -372,6 +412,9 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
             let need_qpc = track_telemetry
                 || fast.ac_enabled
                 || fast.rs_enabled
+                || fast.sg_enabled
+                || fast.dr_enabled
+                || fast.rf_enabled
                 || want_cal
                 || fast.area_drop_alert;
             let t0 = if need_qpc { qpc_now() } else { 0 };
@@ -393,6 +436,8 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                     pressure,
                     btn1,
                     btn2,
+                    near_proximity,
+                    hover_distance,
                     ..
                 } => {
                     let raw_mm_x = x * fast.sx_mm;
@@ -413,6 +458,31 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                             state.cal_phase.store(0, Ordering::Relaxed);
                             state.cal_progress_pct.store(100, Ordering::Relaxed);
                         }
+                    }
+
+                    // Hover lift-off & coordinate teleport spike guard (~5 ns, 0 ms normal delay)
+                    if fast.sg_enabled && !track_diag {
+                        let dt_sg = if last_sg_qpc > 0 {
+                            ((t0 - last_sg_qpc) as f64 / qpc_freq_f64) as f32
+                        } else {
+                            0.001
+                        };
+                        last_sg_qpc = t0;
+                        if spike_guard
+                            .process(
+                                raw_mm_x,
+                                raw_mm_y,
+                                dt_sg,
+                                fast.sg_entry_skip,
+                                fast.sg_max_jump_mm,
+                            )
+                            .is_none()
+                        {
+                            state.spikes_blocked.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    } else {
+                        last_sg_qpc = 0;
                     }
 
                     // 1-Euro anti-chatter filter
@@ -440,6 +510,30 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                         last_filter_qpc = 0;
                     }
 
+                    // Rate-independent Radial Follow Smoothing (~15 ns, 0 GC)
+                    if fast.rf_enabled {
+                        let dt_rf = if last_rf_qpc > 0 {
+                            ((t0 - last_rf_qpc) as f64 / qpc_freq_f64) as f32
+                        } else {
+                            0.001
+                        };
+                        last_rf_qpc = t0;
+                        let (rx_mm, ry_mm) = radial_follow.filter(
+                            filt_mm_x,
+                            filt_mm_y,
+                            dt_rf,
+                            fast.rf_inner_r,
+                            fast.rf_outer_r,
+                            fast.rf_smoothing,
+                        );
+                        filt_mm_x = rx_mm;
+                        filt_mm_y = ry_mm;
+                        x = rx_mm * fast.inv_sx_mm;
+                        y = ry_mm * fast.inv_sy_mm;
+                    } else {
+                        last_rf_qpc = 0;
+                    }
+
                     // Run optional OTD .NET plugin pipeline (zero overhead if no plugins active)
                     if state.plugin_host.has_active_plugins() {
                         let (px, py) = state.plugin_host.process_report(
@@ -454,10 +548,26 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
 
                     let (dx, dy, in_area) = fast.raw_to_abs(x, y);
 
+                    // Lock-free OBS overlay feed (~1 ns idle, ~5 ns streaming, 0 ns when disabled)
+                    if fast.overlay_active && state.overlay.has_clients() {
+                        let (ox, oy) = if fast.overlay_area_only {
+                            fast.raw_to_norm_area(x, y)
+                        } else {
+                            (x * fast.inv_max_x, y * fast.inv_max_y)
+                        };
+                        let op = if fast.overlay_show_pressure {
+                            pressure as f32 * fast.inv_max_pressure
+                        } else {
+                            0.0
+                        };
+                        state.overlay.push_sample(ox, oy, op);
+                    }
+
                     // Pause pen cursor & clicks during 1000Hz Stability surface scan so sweeping edges never clicks anything
                     if track_diag {
                         injector.release_all();
                         resampler.reset();
+                        drop_rescue.reset();
                     } else {
                         let want_left = fast.enable_tip_click && pressure >= fast.tip_threshold_raw;
                         let want_right = !fast.disable_pen_buttons && btn1;
@@ -473,6 +583,9 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                                 && resampler.len() >= 2
                                 && resampler.est_hz() >= fast.rs_target_hz as f32 * 0.95;
                             if bypassed_now || resampler.len() < 2 {
+                                if fast.dr_enabled {
+                                    drop_rescue.push(t_sec, x, y);
+                                }
                                 injector.send_abs(dx, dy, want_left, want_right);
                             } else if btn_changed {
                                 // Click state changes fire immediately at 0ms extra delay
@@ -491,38 +604,56 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                             if resampler.len() > 0 {
                                 resampler.reset();
                             }
+                            if fast.dr_enabled {
+                                rs_want_left = want_left;
+                                rs_want_right = want_right;
+                                drop_rescue.push(t0 as f64 / qpc_freq_f64, x, y);
+                            }
                             injector.send_abs(dx, dy, want_left, want_right);
                         }
                     }
 
-                    // Optional in-game area drop alert (~20 ns cost: 1 QPC read + compare; never steals focus)
-                    if fast.area_drop_alert && !track_diag && in_area {
-                        if last_alert_pkt_qpc > 0 {
+                    // Optional active-area drop logger (~20 ns cost; only logs when close to surface in clean tracking range)
+                    let cur_click = (pressure > 0, btn1, btn2);
+                    let click_edge = cur_click != alert_prev_click;
+                    alert_prev_click = cur_click;
+                    let close_hover =
+                        pressure > 0 || hover_distance.map(|h| h <= 20).unwrap_or(true);
+                    if fast.area_drop_alert
+                        && !track_diag
+                        && in_area
+                        && near_proximity
+                        && close_hover
+                    {
+                        if click_edge {
+                            alert_stable_pkts = 0;
+                        } else if last_alert_pkt_qpc > 0 {
                             let dt_ms = ((t0 - last_alert_pkt_qpc) as f64 / qpc_freq_f64 * 1000.0) as f32;
-                            if dt_ms > 2.2 && dt_ms < 25.0 {
-                                if alert_win_start_qpc == 0
-                                    || ((t0 - alert_win_start_qpc) as f64 / qpc_freq_f64) > 1.0
-                                {
-                                    alert_win_start_qpc = t0;
-                                    alert_win_drops = 1;
+                            if dt_ms > 0.2 && dt_ms < 40.0 {
+                                if alert_base_ms <= 0.0 {
+                                    alert_base_ms = dt_ms;
+                                    alert_stable_pkts = 1;
                                 } else {
-                                    alert_win_drops += 1;
+                                    let drop_thresh = (alert_base_ms * 2.2).max(2.3);
+                                    if dt_ms > drop_thresh && dt_ms < (alert_base_ms * 10.0).max(25.0) {
+                                        if alert_stable_pkts >= 8 {
+                                            if let Some(mut log) = state.drop_log.try_lock() {
+                                                log.record_drop(raw_mm_x, raw_mm_y, dt_ms, alert_base_ms);
+                                            }
+                                        }
+                                    } else if dt_ms <= drop_thresh {
+                                        alert_base_ms = alert_base_ms * 0.95 + dt_ms * 0.05;
+                                        alert_stable_pkts = alert_stable_pkts.saturating_add(1);
+                                    }
                                 }
-                                if alert_win_drops >= 3
-                                    && (last_alert_sent_qpc == 0
-                                        || ((t0 - last_alert_sent_qpc) as f64 / qpc_freq_f64) > 30.0)
-                                {
-                                    state
-                                        .pending_drop_alert_count
-                                        .store(alert_win_drops, Ordering::Release);
-                                    last_alert_sent_qpc = t0;
-                                    alert_win_drops = 0;
-                                }
+                            } else {
+                                alert_stable_pkts = 0;
                             }
                         }
                         last_alert_pkt_qpc = t0;
                     } else {
                         last_alert_pkt_qpc = 0;
+                        alert_stable_pkts = 0;
                     }
 
                     if track_diag {
@@ -614,6 +745,7 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                     last_filter_qpc = 0;
                     last_diag_qpc = 0;
                     last_alert_pkt_qpc = 0;
+                    alert_stable_pkts = 0;
                     if track_telemetry {
                         state.pen_in_range.store(false, Ordering::Relaxed);
                         state.polling_hz_x10.store(0, Ordering::Relaxed);

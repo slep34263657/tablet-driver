@@ -395,3 +395,250 @@ impl TemporalResampler {
         }
     }
 }
+
+/// Hover lift-off & coordinate teleport spike guard (~5 ns, 0 ms normal delay).
+/// Masks the first N unstable packets on proximity entry and rejects impossible single-packet jumps.
+#[derive(Debug, Clone, Copy)]
+pub struct SpikeGuard {
+    last_mm: Option<(f32, f32)>,
+    entry_remaining: u8,
+    consecutive_rejects: u8,
+}
+
+impl SpikeGuard {
+    pub const fn new() -> Self {
+        Self {
+            last_mm: None,
+            entry_remaining: 0,
+            consecutive_rejects: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.last_mm = None;
+        self.entry_remaining = 0;
+        self.consecutive_rejects = 0;
+    }
+
+    /// Evaluates `(mm_x, mm_y)` with inter-packet `dt_s`.
+    /// Returns `Some((x, y))` if valid, or `None` if the packet should be dropped as a glitch/entry spike.
+    #[inline(always)]
+    pub fn process(
+        &mut self,
+        mm_x: f32,
+        mm_y: f32,
+        dt_s: f32,
+        entry_skip: u8,
+        max_jump_mm: f32,
+    ) -> Option<(f32, f32)> {
+        // Detect pen re-entry after being out of hover range (>25 ms gap)
+        if self.last_mm.is_none() || dt_s > 0.025 {
+            self.last_mm = Some((mm_x, mm_y));
+            self.consecutive_rejects = 0;
+            self.entry_remaining = entry_skip;
+            if self.entry_remaining > 0 {
+                self.entry_remaining -= 1;
+                return None;
+            }
+            return Some((mm_x, mm_y));
+        }
+
+        if self.entry_remaining > 0 {
+            self.last_mm = Some((mm_x, mm_y));
+            self.entry_remaining -= 1;
+            return None;
+        }
+
+        let (px, py) = self.last_mm.unwrap();
+        let dx = mm_x - px;
+        let dy = mm_y - py;
+        let dist = (dx * dx + dy * dy).sqrt();
+        // Scale threshold proportionally if dt > 1ms (e.g. 133Hz tablet has 7.5x larger real steps)
+        let rate_scale = (dt_s / 0.001).clamp(1.0, 10.0);
+        let limit = max_jump_mm.max(10.0) * rate_scale;
+
+        if dist > limit && self.consecutive_rejects < 2 {
+            // Single-packet teleport glitch: reject and hold previous position
+            self.consecutive_rejects += 1;
+            return None;
+        }
+
+        self.consecutive_rejects = 0;
+        self.last_mm = Some((mm_x, mm_y));
+        Some((mm_x, mm_y))
+    }
+}
+
+/// Rate-independent (dt-scaled) Radial Follow Smoothing filter (0 GC, ~15 ns/report).
+#[derive(Debug, Clone, Copy)]
+pub struct RadialFollowFilter {
+    initialized: bool,
+    cur_x: f32,
+    cur_y: f32,
+}
+
+impl RadialFollowFilter {
+    pub const fn new() -> Self {
+        Self {
+            initialized: false,
+            cur_x: 0.0,
+            cur_y: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.initialized = false;
+    }
+
+    /// Filters `(mm_x, mm_y)` with inner deadzone `inner_r`, outer leash `outer_r`, and `smoothing` (0.05..1.0).
+    #[inline(always)]
+    pub fn filter(
+        &mut self,
+        mm_x: f32,
+        mm_y: f32,
+        dt_s: f32,
+        inner_r: f32,
+        outer_r: f32,
+        smoothing: f32,
+    ) -> (f32, f32) {
+        if !self.initialized || dt_s <= 0.0 || dt_s > 0.05 {
+            self.initialized = true;
+            self.cur_x = mm_x;
+            self.cur_y = mm_y;
+            return (mm_x, mm_y);
+        }
+
+        let dx = mm_x - self.cur_x;
+        let dy = mm_y - self.cur_y;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let r_in = inner_r.max(0.0);
+        if dist <= r_in || dist < 1e-6 {
+            return (self.cur_x, self.cur_y);
+        }
+
+        let r_out = outer_r.max(r_in + 0.05);
+        let dir_x = dx / dist;
+        let dir_y = dy / dist;
+
+        if dist >= r_out {
+            // Pull directly to the outer leash edge so fast snaps stay immediate
+            let pull = dist - r_out;
+            self.cur_x += dir_x * pull;
+            self.cur_y += dir_y * pull;
+            // Apply dt-normalized smoothing across the remaining outer ring
+            let rem = r_out - r_in;
+            let k = 1.0 - (1.0 - smoothing.clamp(0.05, 0.99)).powf(dt_s * 1000.0);
+            self.cur_x += dir_x * rem * k;
+            self.cur_y += dir_y * rem * k;
+        } else {
+            // Smoothly follow inside [r_in, r_out]
+            let t = ((dist - r_in) / (r_out - r_in)).clamp(0.0, 1.0);
+            let k = 1.0 - (1.0 - smoothing.clamp(0.05, 0.99)).powf(dt_s * 1000.0);
+            let step = (dist - r_in) * (k * (0.35 + 0.65 * t));
+            self.cur_x += dir_x * step;
+            self.cur_y += dir_y * step;
+        }
+        (self.cur_x, self.cur_y)
+    }
+}
+
+/// Estimates Radial Follow smoothing lag in milliseconds (inner ring follow vs fast jump).
+pub fn estimate_radial_follow_delay_ms(smoothing: f32) -> f32 {
+    let s = smoothing.clamp(0.05, 0.99);
+    // 1st-order time constant at 1000Hz reference: tau = -1 / ln(1 - s) ms
+    let tau = -1.0 / (1.0 - s).ln();
+    tau.clamp(0.0, 25.0)
+}
+
+/// Zero-latency 1000Hz drop-gap rescue: 0.00 ms when packets arrive normally,
+/// injects at most 1 damped velocity micro-step only if a packet is late beyond `trigger_ms`.
+#[derive(Debug, Clone, Copy)]
+pub struct DropGapRescue {
+    prev_t: f64,
+    prev_x: f32,
+    prev_y: f32,
+    last_t: f64,
+    last_x: f32,
+    last_y: f32,
+    count: u8,
+    injected_for_gap: bool,
+}
+
+impl DropGapRescue {
+    pub const fn new() -> Self {
+        Self {
+            prev_t: 0.0,
+            prev_x: 0.0,
+            prev_y: 0.0,
+            last_t: 0.0,
+            last_x: 0.0,
+            last_y: 0.0,
+            count: 0,
+            injected_for_gap: false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.count = 0;
+        self.injected_for_gap = false;
+    }
+
+    #[inline(always)]
+    pub fn is_armed(&self) -> bool {
+        self.count >= 2 && !self.injected_for_gap
+    }
+
+    #[inline(always)]
+    pub fn last_t(&self) -> f64 {
+        self.last_t
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, t_sec: f64, x: f32, y: f32) {
+        if self.count > 0 && (t_sec - self.last_t > 0.025 || t_sec <= self.last_t) {
+            self.count = 0;
+        }
+        if self.count >= 1 {
+            self.prev_t = self.last_t;
+            self.prev_x = self.last_x;
+            self.prev_y = self.last_y;
+        }
+        self.last_t = t_sec;
+        self.last_x = x;
+        self.last_y = y;
+        if self.count < 2 {
+            self.count += 1;
+        }
+        self.injected_for_gap = false;
+    }
+
+    /// If `now_sec - last_t >= trigger_s` (and not already rescued for this gap),
+    /// returns a single damped predicted `(x, y)` step (at most 1.0 ms ahead, 0.7x damped).
+    #[inline(always)]
+    pub fn try_rescue(&mut self, now_sec: f64, trigger_ms: f32) -> Option<(f32, f32)> {
+        if !self.is_armed() {
+            return None;
+        }
+        let gap = now_sec - self.last_t;
+        let trig_s = (trigger_ms.clamp(1.2, 4.0) as f64) * 0.001;
+        if gap < trig_s || gap > 0.015 {
+            return None;
+        }
+        let seg_dt = (self.last_t - self.prev_t).max(0.0004);
+        if seg_dt > 0.005 {
+            return None;
+        }
+        let vx = (self.last_x - self.prev_x) as f64 / seg_dt;
+        let vy = (self.last_y - self.prev_y) as f64 / seg_dt;
+        // Damped 0.7x step clamped to 1.0ms so it smoothly bridges 1 dropped packet without overshooting
+        let step_s = gap.min(0.001) * 0.7;
+        self.injected_for_gap = true;
+        Some((
+            (self.last_x as f64 + vx * step_s) as f32,
+            (self.last_y as f64 + vy * step_s) as f32,
+        ))
+    }
+}

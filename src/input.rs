@@ -17,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 #[derive(Debug, Clone)]
 pub struct MonitorInfo {
     pub index: usize,
+    #[allow(dead_code)]
     pub name: String,
     pub left: i32,
     pub top: i32,
@@ -121,6 +122,17 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
             refresh_hz: 60,
             is_primary: true,
         });
+    } else {
+        // Keep Windows primary monitor as Display 1 (index 0), then order others left-to-right.
+        list.sort_by_key(|m| (!m.is_primary, m.left, m.top));
+        for (i, m) in list.iter_mut().enumerate() {
+            m.index = i;
+            m.name = if m.is_primary {
+                format!("Display {} ({}x{}, Primary)", i + 1, m.width, m.height)
+            } else {
+                format!("Display {} ({}x{})", i + 1, m.width, m.height)
+            };
+        }
     }
     list
 }

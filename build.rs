@@ -6,7 +6,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/logo.svg");
     println!("cargo:rerun-if-changed=build.rs");
 
-    // Generate a minimal 32x32 RGBA ICO (tablet outline + center dot) for the taskbar & tray icon.
+    // Generate a 32x32 RGBA ICO (sharp tablet frame + active area) for the taskbar & tray icon.
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let ico_path = out_dir.join("app.ico");
     let ico_bytes = generate_minimal_ico();
@@ -14,6 +14,13 @@ fn main() {
 
     // Also copy to assets/app.ico so shortcuts/explorers can find it.
     let _ = fs::write("assets/app.ico", &ico_bytes);
+
+    // Embed app icon and version metadata into the Windows executable resource table.
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon(ico_path.to_str().unwrap());
+    res.set("ProductName", "tablet-driver");
+    res.set("FileDescription", "Low-latency Windows tablet driver");
+    let _ = res.compile();
 }
 
 fn generate_minimal_ico() -> Vec<u8> {
@@ -21,30 +28,18 @@ fn generate_minimal_ico() -> Vec<u8> {
     let h: usize = 32;
     let mut bgra = vec![0u8; w * h * 4];
 
-    // Draw a crisp rounded tablet outline + center point in off-white (#e8e8ea) on transparent.
+    // Draw sharp tablet outline + offset filled active area in off-white (#e8e8ea) on transparent.
     for y in 0..h {
         for x in 0..w {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-
-            // Outer rect [3..29] x [7..25], thickness 2.0
-            let in_outer = fx >= 3.0 && fx <= 29.0 && fy >= 7.0 && fy <= 25.0;
-            let in_inner = fx >= 5.2 && fx <= 26.8 && fy >= 9.2 && fy <= 22.8;
+            // Outer frame [3..29) x [6..26), 2px border
+            let in_outer = (3..29).contains(&x) && (6..26).contains(&y);
+            let in_inner = (5..27).contains(&x) && (8..24).contains(&y);
             let on_border = in_outer && !in_inner;
 
-            // Center dot at (16, 16), radius 2.6
-            let dx = fx - 16.0;
-            let dy = fy - 16.0;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let alpha = if on_border {
-                255u8
-            } else if dist <= 2.3 {
-                255u8
-            } else if dist <= 3.1 {
-                ((3.1 - dist) / 0.8 * 255.0).clamp(0.0, 255.0) as u8
-            } else {
-                0u8
-            };
+            // Filled offset active area [7..18) x [10..17)
+            let in_area = (7..18).contains(&x) && (10..17).contains(&y);
+
+            let alpha = if on_border || in_area { 255u8 } else { 0u8 };
 
             if alpha > 0 {
                 // ICO BMP is stored bottom-up

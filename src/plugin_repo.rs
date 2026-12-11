@@ -33,6 +33,7 @@ pub struct RepoPlugin {
     pub folder_name: String,
     pub installed: bool,
     pub is_popular: bool,
+    pub repo_source: String,
 }
 
 fn parse_ver(s: &str) -> Vec<u32> {
@@ -115,7 +116,8 @@ fn fetch_archive_bytes(repo: &str) -> Result<Vec<u8>, String> {
 
 /// Fetches the merged plugin catalog from all configured plugin repositories.
 pub fn fetch_catalogs(repos: &[String]) -> Result<Vec<RepoPlugin>, String> {
-    let mut best: BTreeMap<(String, String), (Vec<u32>, Vec<u32>, RawRepoPlugin)> = BTreeMap::new();
+    let mut best: BTreeMap<(String, String, String), (Vec<u32>, Vec<u32>, RawRepoPlugin, String)> =
+        BTreeMap::new();
     let mut errors = Vec::new();
 
     for repo in repos {
@@ -162,13 +164,17 @@ pub fn fetch_catalogs(repos: &[String]) -> Result<Vec<RepoPlugin>, String> {
                 continue;
             }
 
-            let key = (raw.owner.to_lowercase(), raw.name.to_lowercase());
+            let key = (
+                repo.to_lowercase(),
+                raw.owner.to_lowercase(),
+                raw.name.to_lowercase(),
+            );
             let drv_v = parse_ver(&raw.supported_driver_version);
             let plug_v = parse_ver(&raw.plugin_version);
             match best.get(&key) {
-                Some((cur_d, cur_p, _)) if (cur_d, cur_p) >= (&drv_v, &plug_v) => {}
+                Some((cur_d, cur_p, _, _)) if (cur_d, cur_p) >= (&drv_v, &plug_v) => {}
                 _ => {
-                    best.insert(key, (drv_v, plug_v, raw));
+                    best.insert(key, (drv_v, plug_v, raw, repo.clone()));
                 }
             }
         }
@@ -180,7 +186,7 @@ pub fn fetch_catalogs(repos: &[String]) -> Result<Vec<RepoPlugin>, String> {
 
     let mut list: Vec<RepoPlugin> = best
         .into_values()
-        .map(|(_, _, raw)| {
+        .map(|(_, _, raw, repo_source)| {
             let folder_name = sanitize_folder(&raw.owner, &raw.name);
             let installed = plugin_install_dir(&folder_name).is_dir();
             let desc = raw
@@ -200,6 +206,7 @@ pub fn fetch_catalogs(repos: &[String]) -> Result<Vec<RepoPlugin>, String> {
                 folder_name,
                 installed,
                 is_popular,
+                repo_source,
             }
         })
         .collect();

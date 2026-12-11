@@ -2,9 +2,11 @@
 
 mod brand;
 mod config;
+mod diagnostics;
 mod filter;
 mod hid;
 mod input;
+mod overlay;
 mod parsers;
 mod pipeline;
 mod plugin_host;
@@ -12,14 +14,54 @@ mod plugin_repo;
 mod tablet_db;
 mod tray;
 mod ui;
+mod updater;
 
+use crate::brand::WINDOW_CLASS_NAME;
 use crate::config::UserConfig;
 use crate::hid::spawn_hid_thread;
 use crate::pipeline::SharedState;
 use crate::tablet_db::TabletDatabase;
 use std::sync::Arc;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
+
+pub const WM_SHOW_EXISTING: u32 = WM_APP + 42;
+
+struct InstanceGuard(HANDLE);
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn acquire_single_instance() -> Option<InstanceGuard> {
+    let name: Vec<u16> = "Local\\TabletDriverSingleInstanceMutex\0".encode_utf16().collect();
+    unsafe {
+        let Ok(h) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else {
+            return None;
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let cls: Vec<u16> = WINDOW_CLASS_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+            if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+                let _ = PostMessageW(hwnd, WM_SHOW_EXISTING, WPARAM(0), LPARAM(0));
+            }
+            let _ = CloseHandle(h);
+            return None;
+        }
+        Some(InstanceGuard(h))
+    }
+}
 
 fn main() {
+    let Some(_instance_guard) = acquire_single_instance() else {
+        return;
+    };
     let start_minimized = std::env::args().any(|a| a == "--minimized");
     let config = UserConfig::load();
     let db = Arc::new(TabletDatabase::load_default());
@@ -83,6 +125,7 @@ mod tests {
                 btn2: false,
                 eraser: false,
                 near_proximity: true,
+                hover_distance: Some(51),
             }
         );
 
@@ -263,5 +306,46 @@ mod tests {
         rs.push(6.0 * dt, 500.0, 50.0);
         let (sx, _) = rs.sample(6.0 * dt + 0.002, 0.0, 0.4).unwrap();
         assert!(sx <= 505.0, "hard stop overshot: {}", sx);
+    }
+
+    #[test]
+    fn test_updater_semver_compare() {
+        use crate::updater::{is_newer, parse_semver};
+        assert_eq!(parse_semver("v0.1.2"), Some((0, 1, 2)));
+        assert!(is_newer("v0.1.1", "0.1.0"));
+        assert!(is_newer("v1.0.0", "0.9.9"));
+        assert!(!is_newer("v0.1.0", "0.1.0"));
+        assert!(!is_newer("v0.0.9", "0.1.0"));
+    }
+
+    #[test]
+    fn test_spike_guard_radial_follow_and_drop_rescue() {
+        use crate::filter::{DropGapRescue, RadialFollowFilter, SpikeGuard};
+
+        // SpikeGuard: skips first 2 entry packets, passes normal move, rejects 80mm teleport glitch
+        let mut sg = SpikeGuard::new();
+        assert!(sg.process(50.0, 50.0, 0.1, 2, 35.0).is_none());
+        assert!(sg.process(50.2, 50.1, 0.001, 2, 35.0).is_none());
+        assert!(sg.process(50.4, 50.2, 0.001, 2, 35.0).is_some());
+        assert!(sg.process(130.0, 50.2, 0.001, 2, 35.0).is_none()); // teleport rejected
+        assert!(sg.process(50.6, 50.3, 0.001, 2, 35.0).is_some());
+
+        // RadialFollow: holds steady inside inner deadzone, follows past outer leash
+        let mut rf = RadialFollowFilter::new();
+        let (x0, y0) = rf.filter(50.0, 50.0, 0.001, 0.5, 2.5, 0.5);
+        assert_eq!((x0, y0), (50.0, 50.0));
+        let (x1, y1) = rf.filter(50.2, 50.0, 0.001, 0.5, 2.5, 0.5);
+        assert_eq!((x1, y1), (50.0, 50.0)); // inside inner radius
+        let (x2, _) = rf.filter(60.0, 50.0, 0.001, 0.5, 2.5, 0.5);
+        assert!(x2 > 57.0); // pulled past outer leash immediately
+
+        // DropGapRescue: 0ms when healthy, fires 1 damped step on late gap, then disarms until next packet
+        let mut dr = DropGapRescue::new();
+        dr.push(0.000, 100.0, 100.0);
+        dr.push(0.001, 110.0, 100.0);
+        assert!(dr.try_rescue(0.0020, 1.6).is_none()); // only 1.0ms gap -> healthy
+        let rescued = dr.try_rescue(0.0028, 1.6).unwrap(); // 1.8ms gap -> rescue fires
+        assert!(rescued.0 > 110.0 && rescued.0 < 120.0);
+        assert!(dr.try_rescue(0.0040, 1.6).is_none()); // disarmed until next real packet
     }
 }

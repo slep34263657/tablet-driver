@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
-    DarkGrey,
     PureBlack,
+    DarkGrey,
+    Light,
 }
 
 impl Default for ThemeMode {
     fn default() -> Self {
-        Self::DarkGrey
+        Self::PureBlack
     }
 }
 
@@ -41,17 +42,6 @@ impl AccentPreset {
         AccentPreset::Amber,
         AccentPreset::Lavender,
     ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            AccentPreset::None => "White",
-            AccentPreset::Mint => "Green",
-            AccentPreset::Sky => "Blue",
-            AccentPreset::Rose => "Pink",
-            AccentPreset::Amber => "Orange",
-            AccentPreset::Lavender => "Purple",
-        }
-    }
 
     pub fn color_name(self) -> &'static str {
         match self {
@@ -195,6 +185,111 @@ impl Default for NativeResamplerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct SpikeGuardConfig {
+    pub enabled: bool,
+    /// Ignore the first N unstable packets when pen enters hover proximity (0..4).
+    pub entry_skip: u8,
+    /// Reject impossible single-packet jumps larger than this distance in mm (10..120).
+    pub max_jump_mm: f32,
+}
+
+impl Default for SpikeGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            entry_skip: 2,
+            max_jump_mm: 35.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DropRescueConfig {
+    pub enabled: bool,
+    /// Inject a single damped micro-step only if a packet is late beyond this threshold in ms (1.2..4.0).
+    pub trigger_ms: f32,
+}
+
+impl Default for DropRescueConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trigger_ms: 1.6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RadialFollowConfig {
+    pub enabled: bool,
+    /// Inner deadzone radius in mm (0.0..5.0).
+    pub inner_radius_mm: f32,
+    /// Outer smooth follow radius in mm (0.5..15.0).
+    pub outer_radius_mm: f32,
+    /// Smoothing strength in the outer ring (0.05..1.0; higher = snappier, lower = smoother).
+    pub smoothing: f32,
+}
+
+impl Default for RadialFollowConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            inner_radius_mm: 0.3,
+            outer_radius_mm: 2.5,
+            smoothing: 0.45,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayConfig {
+    /// Installed from Browse -> slep plugins (false by default so it doesn't clutter Installed).
+    pub installed: bool,
+    pub enabled: bool,
+    pub port: u16,
+    pub active_area_only: bool,
+    pub show_pressure: bool,
+    pub cursor_color: String,
+    pub trail_color: String,
+    pub bg_color: String,
+    pub bg_opacity: u8,
+    pub border_color: String,
+    pub border_opacity: u8,
+    pub border_width: f32,
+    pub trail_length_ms: u32,
+    pub trail_width: f32,
+    pub trail_smooth: bool,
+    pub corners_rounded: bool,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            installed: true,
+            enabled: false,
+            port: 5139,
+            active_area_only: true,
+            show_pressure: false,
+            cursor_color: "#ffffff".to_string(),
+            trail_color: "#ffffff".to_string(),
+            bg_color: "#000000".to_string(),
+            bg_opacity: 204,
+            border_color: "#ffffff".to_string(),
+            border_opacity: 255,
+            border_width: 1.5,
+            trail_length_ms: 200,
+            trail_width: 2.0,
+            trail_smooth: false,
+            corners_rounded: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UserConfig {
     pub tablet_area: AreaRect,
     pub display_area: AreaRect,
@@ -205,8 +300,9 @@ pub struct UserConfig {
     pub tip_threshold: f32,
     pub enable_tip_click: bool,
     pub disable_pen_buttons: bool,
-    pub allow_other_monitors: bool,
+    pub hide_non_main_monitors: bool,
     pub flip_tablet_preview: bool,
+    pub grid_snap: bool,
     pub area_locked: bool,
     pub round_display_values: bool,
     pub show_area_dimensions: bool,
@@ -214,6 +310,7 @@ pub struct UserConfig {
     pub osu_playfield_monitor: Option<usize>,
     pub close_to_tray: bool,
     pub run_at_startup: bool,
+    pub auto_check_updates: bool,
     pub theme_mode: ThemeMode,
     pub accent: AccentPreset,
     /// When Some("#rrggbb"), overrides `accent` preset with a custom user swatch.
@@ -224,8 +321,13 @@ pub struct UserConfig {
     pub plugin_repos: Vec<String>,
     pub anti_chatter: NativeAntiChatterConfig,
     pub resampler: NativeResamplerConfig,
+    pub spike_guard: SpikeGuardConfig,
+    pub drop_rescue: DropRescueConfig,
+    pub radial_follow: RadialFollowConfig,
+    pub overlay: OverlayConfig,
     pub safe_zone: SafeZoneConfig,
     pub plugins: Vec<PluginEntryConfig>,
+    pub hidden_plugins: Vec<String>,
 }
 
 impl Default for UserConfig {
@@ -251,8 +353,9 @@ impl Default for UserConfig {
             tip_threshold: 0.01,
             enable_tip_click: true,
             disable_pen_buttons: true,
-            allow_other_monitors: false,
+            hide_non_main_monitors: false,
             flip_tablet_preview: false,
+            grid_snap: false,
             area_locked: false,
             round_display_values: false,
             show_area_dimensions: true,
@@ -260,19 +363,24 @@ impl Default for UserConfig {
             osu_playfield_monitor: None,
             close_to_tray: true,
             run_at_startup: false,
-            theme_mode: ThemeMode::DarkGrey,
+            auto_check_updates: true,
+            theme_mode: ThemeMode::PureBlack,
             accent: AccentPreset::None,
             custom_accent: None,
             custom_accents: Vec::new(),
             presets: Vec::new(),
             plugin_repos: vec![
                 "OpenTabletDriver/Plugin-Repository".to_string(),
-                "slep34263657/Tablet-Plugins".to_string(),
             ],
             anti_chatter: NativeAntiChatterConfig::default(),
             resampler: NativeResamplerConfig::default(),
+            spike_guard: SpikeGuardConfig::default(),
+            drop_rescue: DropRescueConfig::default(),
+            radial_follow: RadialFollowConfig::default(),
+            overlay: OverlayConfig::default(),
             safe_zone: SafeZoneConfig::default(),
             plugins: Vec::new(),
+            hidden_plugins: Vec::new(),
         }
     }
 }
@@ -302,10 +410,24 @@ impl UserConfig {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        match fs::read_to_string(&path) {
+        let mut cfg: Self = match fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
             Err(_) => Self::default(),
+        };
+        // Tablet Overlay is built-in (hideable via right-click in Plugins)
+        cfg.overlay.installed = true;
+        // Ensure the official OTD repository is always present and strip deprecated personal repo
+        cfg.plugin_repos
+            .retain(|r| !r.to_ascii_lowercase().contains("slep34263657/tablet-plugins"));
+        let has_otd = cfg
+            .plugin_repos
+            .iter()
+            .any(|r| r.to_ascii_lowercase().contains("opentabletdriver/plugin-repository"));
+        if !has_otd {
+            cfg.plugin_repos
+                .insert(0, "OpenTabletDriver/Plugin-Repository".to_string());
         }
+        cfg
     }
 
     pub fn save(&self) -> Result<(), String> {

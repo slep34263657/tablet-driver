@@ -2,17 +2,21 @@ pub mod theme;
 
 use crate::brand::{APP_DISPLAY_NAME, WINDOW_CLASS_NAME};
 use crate::config::{AccentPreset, AreaPreset, AreaRect, PluginEntryConfig, ThemeMode, UserConfig};
-use crate::filter::{estimate_delays_ms, estimate_resampler_delay_ms};
-use crate::pipeline::{SharedState, STABILITY_GRID_H, STABILITY_GRID_W};
+use crate::diagnostics::{self, LatencyScanReport};
+use crate::filter::{
+    estimate_delays_ms, estimate_radial_follow_delay_ms, estimate_resampler_delay_ms,
+};
+use crate::pipeline::{DropSeverity, SharedState, STABILITY_GRID_H, STABILITY_GRID_W};
 use crate::plugin_host::{PluginDescriptor, PluginHost};
 use crate::plugin_repo::{self, RepoPlugin};
 use crate::tray::{set_run_at_startup, TrayIcon, CMD_TRAY_QUIT, CMD_TRAY_SHOW, WM_TRAYICON};
 use crate::ui::theme::{parse_hex_rgb, Theme};
+use crate::updater::{self, UpdateStatus, CURRENT_VERSION};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::core::{PCWSTR, PCSTR};
 use windows::Foundation::Numerics::Matrix3x2;
@@ -46,23 +50,24 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
+    VK_TAB,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, CW_USEDEFAULT, GWLP_USERDATA, HICON, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, ICON_BIG, IDC_ARROW, LR_DEFAULTCOLOR, MF_CHECKED, MF_STRING, MF_UNCHECKED, MSG,
-    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
-    WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, CW_USEDEFAULT, GWLP_USERDATA, HICON,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, ICON_BIG, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZEWE, LR_DEFAULTCOLOR,
+    MF_CHECKED, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 const TIMER_UI_REFRESH: usize = 1;
@@ -70,12 +75,14 @@ const TIMER_ALERT_CHECK: usize = 2;
 const CMD_CANVAS_FLIP_PREVIEW: u32 = 1010;
 const CMD_CANVAS_LOCK_AREA: u32 = 1013;
 const CMD_CANVAS_LOCK_ASPECT: u32 = 1014;
+const CMD_CANVAS_GRID_SNAP: u32 = 1015;
 const CMD_PRESET_OVERWRITE: u32 = 1011;
 const CMD_PRESET_DELETE: u32 = 1012;
 const CMD_DISPLAY_SET_ALL: u32 = 1020;
 const CMD_DISPLAY_TOGGLE_OSU: u32 = 1021;
 const CMD_CUSTOM_COLOR_DELETE: u32 = 1022;
 const CMD_REPO_DELETE: u32 = 1023;
+const CMD_PLUGIN_TOGGLE_HIDE: u32 = 1024;
 const CMD_DISPLAY_SET_MON_BASE: u32 = 1030;
 const MAX_CUSTOM_COLORS: usize = 5;
 const MAX_UNDO_STEPS: usize = 50;
@@ -106,6 +113,7 @@ enum Tab {
     Area,
     Plugins,
     Settings,
+    Diagnostics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +182,30 @@ enum ActiveSlider {
         track_x: f32,
         track_w: f32,
     },
+    RfSlider {
+        kind: u8, // 0=inner_r, 1=outer_r, 2=smoothing
+        track_x: f32,
+        track_w: f32,
+    },
+    SgMaxJump {
+        track_x: f32,
+        track_w: f32,
+    },
+    DrTrigger {
+        track_x: f32,
+        track_w: f32,
+    },
+    OverlaySlider {
+        kind: u8, // 0=trail_len, 1=trail_w, 2=border_w, 3=bg_op, 4=border_op
+        track_x: f32,
+        track_w: f32,
+    },
+    NumericScrub {
+        field: NumericField,
+        start_x: f32,
+        start_val: f32,
+        dragged: bool,
+    },
     PluginProp {
         type_name: String,
         prop_name: String,
@@ -192,9 +224,11 @@ enum HitAction {
     WindowClose,
     SwitchAreaView(AreaView),
     ToggleAspectLock,
+    #[allow(dead_code)]
     CenterArea,
     FullArea,
     ImportOtd,
+    #[allow(dead_code)]
     CycleMonitor,
     FocusNumeric(NumericField),
     StartSavePreset,
@@ -205,7 +239,7 @@ enum HitAction {
     RefreshRepo,
     FocusPluginSearch,
     StartAddRepo,
-    RepoChipNoop(usize),
+    SelectPluginRepo(usize),
     InstallRepoPlugin(usize),
     UninstallRepoPlugin(usize),
     ToggleNativeAntiChatter,
@@ -230,6 +264,42 @@ enum HitAction {
         track_w: f32,
     },
     ToggleRsAutoBypass,
+    ToggleRadialFollow,
+    StartRfSlider {
+        kind: u8,
+        track_x: f32,
+        track_w: f32,
+    },
+    ToggleSpikeGuard,
+    SetSgEntrySkip(u8),
+    StartSgMaxJumpSlider {
+        track_x: f32,
+        track_w: f32,
+    },
+    ToggleDropRescue,
+    StartDrTriggerSlider {
+        track_x: f32,
+        track_w: f32,
+    },
+    RunLatencyScan,
+    ClearSavedMap,
+    ClearDropLog,
+    CopyEventLog,
+    ClearEventLog,
+    ToggleNativeOverlay,
+    CopyOverlayUrl,
+    ApplyOverlayPreset(u8),
+    PickOverlayColor(u8), // 0=cursor, 1=trail, 2=bg, 3=border
+    StartOverlaySlider {
+        kind: u8,
+        track_x: f32,
+        track_w: f32,
+    },
+    SetOverlaySmooth(bool),
+    SetOverlayRounded(bool),
+    ToggleOverlayAreaOnly,
+    ToggleOverlayShowPressure,
+    ToggleHiddenPluginsSection,
     ToggleDiagTest,
     ResetDiagTest,
     ApplySafeZone,
@@ -263,10 +333,13 @@ enum HitAction {
         track_w: f32,
     },
     ToggleDisableButtons,
-    ToggleAllowOtherMonitors,
+    ToggleHideNonMainMonitors,
     SetMainMonitor(i32),
     ToggleCloseToTray,
     ToggleRunAtStartup,
+    ToggleAutoCheckUpdates,
+    CheckForUpdates,
+    InstallUpdate,
     ResetDefaults,
 }
 
@@ -281,6 +354,8 @@ struct CanvasGeom {
     tablet_rect: D2D_RECT_F,
     tablet_w_mm: f32,
     tablet_h_mm: f32,
+    origin_x: f32,
+    origin_y: f32,
     scale: f32,
 }
 
@@ -292,6 +367,8 @@ struct AppUi {
     rt: Option<ID2D1HwndRenderTarget>,
     fmt_body: IDWriteTextFormat,
     fmt_body_center: IDWriteTextFormat,
+    fmt_body_semi_center: IDWriteTextFormat,
+    #[allow(dead_code)]
     fmt_body_right: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
     fmt_small_top: IDWriteTextFormat,
@@ -310,6 +387,7 @@ struct AppUi {
     plugin_view: PluginView,
     mouse_x: f32,
     mouse_y: f32,
+    mouse_down: bool,
     tracking_mouse_leave: bool,
     last_hover_idx: Option<usize>,
     hits: Vec<HitRect>,
@@ -333,18 +411,28 @@ struct AppUi {
     context_display_mon: Option<usize>,
     context_custom_color_idx: Option<usize>,
     context_repo_idx: Option<usize>,
+    context_plugin_id: Option<String>,
+    plugin_card_rects: Vec<(D2D_RECT_F, String)>,
+    show_hidden_plugins: bool,
     undo_stack: Vec<UndoEntry>,
 
     active_slider: ActiveSlider,
     plugin_scroll_y: f32,
     browse_scroll_y: f32,
     settings_scroll_y: f32,
+    diag_scroll_y: f32,
+    latency_report: LatencyScanReport,
     plugins_list: Vec<PluginDescriptor>,
     repo_state: Arc<Mutex<RepoUiState>>,
     searching_plugins: bool,
     plugin_search_text: String,
     adding_repo: bool,
     repo_input_text: String,
+    selected_repo_idx: usize,
+    overlay_copied_at: Option<std::time::Instant>,
+    update_status: Arc<Mutex<UpdateStatus>>,
+    update_dirty: Arc<AtomicBool>,
+    update_exit_now: Arc<AtomicBool>,
     last_draw_sig: (bool, bool, u32, u32, u32),
 }
 
@@ -380,6 +468,7 @@ pub fn run_ui(state: Arc<SharedState>, start_minimized: bool) {
 
         let fmt_body = mk_fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
         let fmt_body_center = mk_fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+        let fmt_body_semi_center = mk_fmt(13.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
         let fmt_body_right = mk_fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING);
         let fmt_small = mk_fmt(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
         let fmt_small_top = mk_fmt(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -468,6 +557,7 @@ pub fn run_ui(state: Arc<SharedState>, start_minimized: bool) {
             rt: None,
             fmt_body,
             fmt_body_center,
+            fmt_body_semi_center,
             fmt_body_right,
             fmt_small,
             fmt_small_top,
@@ -484,6 +574,7 @@ pub fn run_ui(state: Arc<SharedState>, start_minimized: bool) {
             plugin_view: PluginView::Installed,
             mouse_x: -1.0,
             mouse_y: -1.0,
+            mouse_down: false,
             tracking_mouse_leave: false,
             last_hover_idx: None,
             hits: Vec::new(),
@@ -504,21 +595,34 @@ pub fn run_ui(state: Arc<SharedState>, start_minimized: bool) {
             context_display_mon: None,
             context_custom_color_idx: None,
             context_repo_idx: None,
+            context_plugin_id: None,
+            plugin_card_rects: Vec::new(),
+            show_hidden_plugins: false,
             undo_stack: Vec::new(),
             active_slider: ActiveSlider::None,
             plugin_scroll_y: 0.0,
             browse_scroll_y: 0.0,
             settings_scroll_y: 0.0,
+            diag_scroll_y: 0.0,
+            latency_report: LatencyScanReport::default(),
             plugins_list,
             repo_state: Arc::new(Mutex::new(RepoUiState::default())),
             searching_plugins: false,
             plugin_search_text: String::new(),
             adding_repo: false,
             repo_input_text: String::new(),
+            selected_repo_idx: 0,
+            overlay_copied_at: None,
+            update_status: Arc::new(Mutex::new(UpdateStatus::Idle)),
+            update_dirty: Arc::new(AtomicBool::new(false)),
+            update_exit_now: Arc::new(AtomicBool::new(false)),
             last_draw_sig: (false, false, 0, 0, 0),
         });
 
         app.apply_dwm_theme();
+        if app.state.config.read().auto_check_updates {
+            app.trigger_update_check();
+        }
         if app.visible {
             let _ = SetTimer(hwnd, TIMER_UI_REFRESH, 1, None);
         }
@@ -565,8 +669,9 @@ impl AppUi {
 
     fn apply_dwm_theme(&self) {
         let theme = self.current_theme();
+        let is_dark = self.state.config.read().theme_mode != ThemeMode::Light;
         unsafe {
-            let dark: BOOL = BOOL(1);
+            let dark: BOOL = BOOL(if is_dark { 1 } else { 0 });
             let _ = DwmSetWindowAttribute(
                 self.hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -665,6 +770,7 @@ impl AppUi {
 
         let theme = self.current_theme();
         self.hits.clear();
+        self.plugin_card_rects.clear();
         self.canvas_geom = None;
 
         unsafe {
@@ -677,59 +783,112 @@ impl AppUi {
             };
 
             let b_surface = brush(theme.surface);
+            let b_surface_subtle = brush(theme.surface_subtle);
+            let b_control = brush(theme.control_bg);
             let b_hover = brush(theme.hover);
             let b_border = brush(theme.border);
+            let b_hairline = brush(theme.hairline);
             let b_text = brush(theme.text_primary);
             let b_sec = brush(theme.text_secondary);
             let b_hint = brush(theme.text_hint);
             let b_accent = brush(theme.accent);
-            let b_accent_fill = brush(theme.accent_fill);
             let b_err = brush(theme.error);
 
-            // Integrated compact top bar (34px): tabs on left, status + window controls on right
-            let top_h = 34.0;
+            // Integrated top bar (38px): subtle elevated chrome, tabs on left, status + controls on right
+            let top_h = 38.0;
+            rt.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: self.width,
+                    bottom: top_h,
+                },
+                &b_surface,
+            );
             let div_rect = D2D_RECT_F {
                 left: 0.0,
                 top: top_h - 1.0,
                 right: self.width,
                 bottom: top_h,
             };
-            rt.FillRectangle(&div_rect, &b_border);
+            rt.FillRectangle(&div_rect, &b_hairline);
 
             let tabs = [
-                (Tab::Area, "Area"),
-                (Tab::Plugins, "Plugins"),
-                (Tab::Settings, "Settings"),
+                (Tab::Area, "Area", 56.0),
+                (Tab::Plugins, "Plugins", 66.0),
+                (Tab::Settings, "Settings", 68.0),
+                (Tab::Diagnostics, "Diagnostics", 86.0),
             ];
-            let mut tx = 10.0;
-            for (tab_id, label) in tabs {
-                let tw = 64.0;
+            let mut tx = 14.0;
+            for (tab_id, label, tw) in tabs {
                 let r = D2D_RECT_F {
                     left: tx,
-                    top: 3.0,
+                    top: 5.0,
                     right: tx + tw,
-                    bottom: top_h - 3.0,
+                    bottom: top_h - 5.0,
                 };
-                let hovered = pt_in_rect(self.mouse_x, self.mouse_y, r);
+                let hovered = matches!(self.active_slider, ActiveSlider::None)
+            && self.drag_mode == AreaDragMode::None
+            && pt_in_rect(self.mouse_x, self.mouse_y, r);
                 if hovered && self.tab != tab_id {
                     draw_round_fill(&rt, r, 6.0, &b_hover);
                 }
-                let text_brush = if self.tab == tab_id { &b_text } else { &b_sec };
-                draw_text(&rt, label, &self.fmt_body_center, r, text_brush);
-                if self.tab == tab_id {
+                let active_tab = self.tab == tab_id;
+                let text_brush = if active_tab { &b_text } else { &b_sec };
+                let tab_fmt = if active_tab {
+                    &self.fmt_body_semi_center
+                } else {
+                    &self.fmt_body_center
+                };
+                draw_text(&rt, label, tab_fmt, r, text_brush);
+                if active_tab {
                     let ind = D2D_RECT_F {
-                        left: tx + 10.0,
-                        top: top_h - 2.0,
-                        right: tx + tw - 10.0,
-                        bottom: top_h,
+                        left: tx + 14.0,
+                        top: top_h - 2.5,
+                        right: tx + tw - 14.0,
+                        bottom: top_h - 0.5,
                     };
-                    rt.FillRectangle(&ind, &b_accent);
+                    draw_round_fill(&rt, ind, 1.0, &b_accent);
                 }
                 self.hits.push(HitRect {
                     rect: r,
                     action: HitAction::SwitchTab(tab_id),
                 });
                 tx += tw + 4.0;
+            }
+
+            // Quiet update pill in top bar (only visible when a newer release exists or is downloading)
+            let top_upd = self.update_status.lock().clone();
+            match top_upd {
+                UpdateStatus::Available(info) => {
+                    let lbl = format!("Update v{}", info.version);
+                    let uw = 92.0;
+                    let ur = D2D_RECT_F {
+                        left: tx + 6.0,
+                        top: 6.0,
+                        right: tx + 6.0 + uw,
+                        bottom: top_h - 6.0,
+                    };
+                    if pt_in_rect(self.mouse_x, self.mouse_y, ur) {
+                        draw_round_fill(&rt, ur, 5.0, &b_hover);
+                    }
+                    draw_round_stroke(&rt, ur, 5.0, &b_accent, 1.0);
+                    draw_text(&rt, &lbl, &self.fmt_small_center, ur, &b_text);
+                    self.hits.push(HitRect {
+                        rect: ur,
+                        action: HitAction::InstallUpdate,
+                    });
+                }
+                UpdateStatus::Downloading => {
+                    let ur = D2D_RECT_F {
+                        left: tx + 6.0,
+                        top: 6.0,
+                        right: tx + 86.0,
+                        bottom: top_h - 6.0,
+                    };
+                    draw_text(&rt, "Updating...", &self.fmt_small_center, ur, &b_sec);
+                }
+                _ => {}
             }
 
             // Minimal native-feeling window buttons (Minimize & Close) on far right
@@ -838,18 +997,19 @@ impl AppUi {
             };
             rt.FillEllipse(&dot, if connected { &b_accent } else { &b_hint });
 
-            // Body content area (tight, condensed padding)
+            // Body content area (balanced 18px side / 12px vertical rhythm)
             let body = D2D_RECT_F {
-                left: 14.0,
-                top: top_h + 6.0,
-                right: self.width - 14.0,
-                bottom: self.height - 10.0,
+                left: 18.0,
+                top: top_h + 12.0,
+                right: self.width - 18.0,
+                bottom: self.height - 14.0,
             };
 
+            let top_bar_hits_end = self.hits.len();
             match self.tab {
                 Tab::Area => self.render_area_tab(
-                    &rt, body, &b_surface, &b_hover, &b_border, &b_text, &b_sec, &b_hint,
-                    &b_accent, &b_accent_fill,
+                    &rt, body, &b_surface_subtle, &b_control, &b_hover, &b_border, &b_hairline,
+                    &b_text, &b_sec, &b_hint, &b_accent,
                 ),
                 Tab::Plugins => self.render_plugins_tab(
                     &rt, body, &b_surface, &b_hover, &b_border, &b_text, &b_sec, &b_hint,
@@ -859,6 +1019,22 @@ impl AppUi {
                     &rt, body, &b_surface, &b_hover, &b_border, &b_text, &b_sec, &b_hint,
                     &b_accent, &b_err,
                 ),
+                Tab::Diagnostics => self.render_diagnostics_tab(
+                    &rt, body, &b_surface, &b_hover, &b_border, &b_text, &b_sec, &b_hint,
+                    &b_accent, &b_err,
+                ),
+            }
+            // Clip body hit rects to below the top bar so scrolled content never blocks tab clicks
+            let mut idx = top_bar_hits_end;
+            while idx < self.hits.len() {
+                if self.hits[idx].rect.bottom <= top_h {
+                    self.hits.remove(idx);
+                } else {
+                    if self.hits[idx].rect.top < top_h {
+                        self.hits[idx].rect.top = top_h;
+                    }
+                    idx += 1;
+                }
             }
 
             if rt.EndDraw(None, None).is_err() {
@@ -872,62 +1048,71 @@ impl AppUi {
         &mut self,
         rt: &ID2D1HwndRenderTarget,
         body: D2D_RECT_F,
-        b_surface: &ID2D1SolidColorBrush,
+        b_surface_subtle: &ID2D1SolidColorBrush,
+        b_control: &ID2D1SolidColorBrush,
         b_hover: &ID2D1SolidColorBrush,
         b_border: &ID2D1SolidColorBrush,
+        b_hairline: &ID2D1SolidColorBrush,
         b_text: &ID2D1SolidColorBrush,
         b_sec: &ID2D1SolidColorBrush,
         b_hint: &ID2D1SolidColorBrush,
         b_accent: &ID2D1SolidColorBrush,
-        b_accent_fill: &ID2D1SolidColorBrush,
     ) {
-        let controls_h = 38.0;
+        let controls_h = 42.0;
         let canvas_box = D2D_RECT_F {
             left: body.left,
             top: body.top,
             right: body.right,
-            bottom: (body.bottom - controls_h - 6.0).max(body.top + 140.0),
+            bottom: (body.bottom - controls_h - 10.0).max(body.top + 140.0),
         };
 
         let cfg = self.state.config.read().clone();
 
-        // Compact Tablet / Display view switcher in top-left (no outer frame box)
+        // Native segmented control for Tablet / Display
         let sw_x = canvas_box.left;
         let sw_y = canvas_box.top;
-        let sw_x2 = self.draw_pill_button(
-            rt,
-            sw_x,
-            sw_y,
-            52.0,
-            22.0,
-            "Tablet",
-            self.area_view == AreaView::Tablet,
-            HitAction::SwitchAreaView(AreaView::Tablet),
-            b_hover,
-            b_border,
-            b_accent,
-            b_text,
-            b_sec,
-        );
-        let _ = self.draw_pill_button(
-            rt,
-            sw_x2 + 4.0,
-            sw_y,
-            56.0,
-            22.0,
-            "Display",
-            self.area_view == AreaView::Display,
-            HitAction::SwitchAreaView(AreaView::Display),
-            b_hover,
-            b_border,
-            b_accent,
-            b_text,
-            b_sec,
-        );
+        let seg_r = D2D_RECT_F {
+            left: sw_x,
+            top: sw_y,
+            right: sw_x + 122.0,
+            bottom: sw_y + 26.0,
+        };
+        draw_round_fill(rt, seg_r, 6.0, b_control);
+        draw_round_stroke(rt, seg_r, 6.0, b_hairline, 1.0);
+        let segs = [
+            (AreaView::Tablet, "Tablet", sw_x + 2.0, 58.0),
+            (AreaView::Display, "Display", sw_x + 62.0, 58.0),
+        ];
+        for (v, lbl, sx, sw) in segs {
+            let sr = D2D_RECT_F {
+                left: sx,
+                top: sw_y + 2.0,
+                right: sx + sw,
+                bottom: sw_y + 24.0,
+            };
+            let is_act = self.area_view == v;
+            let hov = pt_in_rect(self.mouse_x, self.mouse_y, sr);
+            if is_act {
+                draw_round_fill(rt, sr, 4.5, b_hover);
+                draw_round_stroke(rt, sr, 4.5, b_border, 1.0);
+            } else if hov {
+                draw_round_fill(rt, sr, 4.5, b_hover);
+            }
+            let fmt = if is_act {
+                &self.fmt_body_semi_center
+            } else {
+                &self.fmt_body_center
+            };
+            draw_text(rt, lbl, fmt, sr, if is_act || hov { b_text } else { b_sec });
+            self.hits.push(HitRect {
+                rect: sr,
+                action: HitAction::SwitchAreaView(v),
+            });
+        }
 
-        let pad_top = 28.0;
-        let pad_side = 12.0;
-        let pad_bot = 8.0;
+        let pad_top = 34.0;
+        let pad_side = 16.0;
+        let pad_bot = 10.0;
         let avail_w = (canvas_box.right - canvas_box.left - pad_side * 2.0).max(40.0);
         let avail_h = (canvas_box.bottom - canvas_box.top - pad_top - pad_bot).max(40.0);
 
@@ -950,13 +1135,16 @@ impl AppUi {
                 tablet_rect,
                 tablet_w_mm: tw_mm,
                 tablet_h_mm: th_mm,
+                origin_x: 0.0,
+                origin_y: 0.0,
                 scale,
             });
 
             let flipped = cfg.flip_tablet_preview;
 
-            // Sharp 90-degree physical digitizer outline + center crosshairs + cable side indicator
+            // Sharp 90-degree physical digitizer surface + subtle crosshairs + cable side indicator
             unsafe {
+                rt.FillRectangle(&tablet_rect, b_surface_subtle);
                 rt.DrawRectangle(&tablet_rect, b_border, 1.0, None);
 
                 // Blocked bad edge zones (from 1000Hz Stability surface map)
@@ -1026,18 +1214,89 @@ impl AppUi {
                 };
                 rt.FillRectangle(&nub_r, b_border);
 
+                if cfg.grid_snap {
+                    let (step_x, step_y) = tablet_grid_steps_mm(
+                        tw_mm,
+                        cfg.tablet_area.width,
+                        cfg.tablet_area.height,
+                    );
+                    let cx_mm = tw_mm * 0.5;
+                    let cy_mm = th_mm * 0.5;
+                    let mut k = 1i32;
+                    loop {
+                        let off = k as f32 * step_x;
+                        let x_hi = cx_mm + off;
+                        let x_lo = cx_mm - off;
+                        if x_hi >= tw_mm - 0.25 && x_lo <= 0.25 {
+                            break;
+                        }
+                        if x_hi < tw_mm - 0.25 {
+                            let gx = ox + x_hi * scale;
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: gx, y: oy },
+                                D2D_POINT_2F { x: gx, y: oy + draw_h },
+                                b_hairline,
+                                1.0,
+                                None,
+                            );
+                        }
+                        if x_lo > 0.25 {
+                            let gx = ox + x_lo * scale;
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: gx, y: oy },
+                                D2D_POINT_2F { x: gx, y: oy + draw_h },
+                                b_hairline,
+                                1.0,
+                                None,
+                            );
+                        }
+                        k += 1;
+                    }
+                    let mut k = 1i32;
+                    loop {
+                        let off = k as f32 * step_y;
+                        let y_hi = cy_mm + off;
+                        let y_lo = cy_mm - off;
+                        if y_hi >= th_mm - 0.25 && y_lo <= 0.25 {
+                            break;
+                        }
+                        if y_hi < th_mm - 0.25 {
+                            let gy = oy + y_hi * scale;
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: ox, y: gy },
+                                D2D_POINT_2F { x: ox + draw_w, y: gy },
+                                b_hairline,
+                                1.0,
+                                None,
+                            );
+                        }
+                        if y_lo > 0.25 {
+                            let gy = oy + y_lo * scale;
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: ox, y: gy },
+                                D2D_POINT_2F { x: ox + draw_w, y: gy },
+                                b_hairline,
+                                1.0,
+                                None,
+                            );
+                        }
+                        k += 1;
+                    }
+                }
+
+                let center_brush = if cfg.grid_snap { b_border } else { b_hairline };
                 rt.DrawLine(
                     D2D_POINT_2F { x: ox + draw_w * 0.5, y: oy },
                     D2D_POINT_2F { x: ox + draw_w * 0.5, y: oy + draw_h },
-                    b_border,
-                    0.75,
+                    center_brush,
+                    1.0,
                     None,
                 );
                 rt.DrawLine(
                     D2D_POINT_2F { x: ox, y: oy + draw_h * 0.5 },
                     D2D_POINT_2F { x: ox + draw_w, y: oy + draw_h * 0.5 },
-                    b_border,
-                    0.75,
+                    center_brush,
+                    1.0,
                     None,
                 );
             }
@@ -1066,7 +1325,6 @@ impl AppUi {
             unsafe {
                 let rot_mat = Matrix3x2::rotation(vis_rot, cx, cy);
                 rt.SetTransform(&rot_mat);
-                rt.FillRectangle(&area_r, b_accent_fill);
                 rt.DrawRectangle(&area_r, b_accent, 1.5, None);
 
                 // Aspect ratio centered subtly inside the area
@@ -1140,13 +1398,32 @@ impl AppUi {
                 });
             }
         } else {
-            // Display mapping canvas: shows all monitors in virtual desktop + draggable mapped Display area
+            // Display mapping canvas: shows all monitors (or only the main monitor when hidden)
             let vd = crate::input::get_virtual_desktop();
-            let vd_w = vd.width.max(1) as f32;
-            let vd_h = vd.height.max(1) as f32;
-            let scale = (avail_w / vd_w).min(avail_h / vd_h);
-            let draw_w = vd_w * scale;
-            let draw_h = vd_h * scale;
+            let all_mons = self.state.monitors.read().clone();
+            let main_idx = resolve_main_monitor_index(&cfg, &all_mons, vd);
+            let main_mon = all_mons.get(main_idx).cloned();
+
+            let (view_w, view_h, origin_x, origin_y, vis_mons) =
+                if cfg.hide_non_main_monitors {
+                    if let Some(m) = main_mon {
+                        (
+                            m.width.max(1) as f32,
+                            m.height.max(1) as f32,
+                            (m.left - vd.left) as f32,
+                            (m.top - vd.top) as f32,
+                            vec![m],
+                        )
+                    } else {
+                        (vd.width.max(1) as f32, vd.height.max(1) as f32, 0.0, 0.0, all_mons)
+                    }
+                } else {
+                    (vd.width.max(1) as f32, vd.height.max(1) as f32, 0.0, 0.0, all_mons)
+                };
+
+            let scale = (avail_w / view_w).min(avail_h / view_h);
+            let draw_w = view_w * scale;
+            let draw_h = view_h * scale;
             let ox = canvas_box.left + (canvas_box.right - canvas_box.left - draw_w) * 0.5;
             let oy = canvas_box.top + pad_top + (avail_h - draw_h) * 0.5;
 
@@ -1159,16 +1436,17 @@ impl AppUi {
             self.canvas_geom = Some(CanvasGeom {
                 canvas_box,
                 tablet_rect: vd_rect,
-                tablet_w_mm: vd_w,
-                tablet_h_mm: vd_h,
+                tablet_w_mm: view_w,
+                tablet_h_mm: view_h,
+                origin_x,
+                origin_y,
                 scale,
             });
 
-            // Draw each physical monitor inside the virtual desktop
-            let mons = self.state.monitors.read().clone();
-            for m in &mons {
-                let mx = ox + (m.left - vd.left) as f32 * scale;
-                let my = oy + (m.top - vd.top) as f32 * scale;
+            // Draw each visible physical monitor
+            for m in &vis_mons {
+                let mx = ox + ((m.left - vd.left) as f32 - origin_x) * scale;
+                let my = oy + ((m.top - vd.top) as f32 - origin_y) * scale;
                 let mw = m.width as f32 * scale;
                 let mh = m.height as f32 * scale;
                 let mr = D2D_RECT_F {
@@ -1178,6 +1456,7 @@ impl AppUi {
                     bottom: my + mh,
                 };
                 unsafe {
+                    rt.FillRectangle(&mr, b_surface_subtle);
                     rt.DrawRectangle(&mr, b_border, 1.0, None);
                 }
                 let mlbl = format!("Display {} ({}×{})", m.index + 1, m.width, m.height);
@@ -1241,8 +1520,8 @@ impl AppUi {
             }
 
             // Active Display area box (draggable to reposition on monitor(s))
-            let cx = ox + cfg.display_area.x * scale;
-            let cy = oy + cfg.display_area.y * scale;
+            let cx = ox + (cfg.display_area.x - origin_x) * scale;
+            let cy = oy + (cfg.display_area.y - origin_y) * scale;
             let aw = cfg.display_area.width * scale;
             let ah = cfg.display_area.height * scale;
             let area_r = D2D_RECT_F {
@@ -1252,7 +1531,6 @@ impl AppUi {
                 bottom: cy + ah * 0.5,
             };
             unsafe {
-                rt.FillRectangle(&area_r, b_accent_fill);
                 rt.DrawRectangle(&area_r, b_accent, 1.5, None);
 
                 if cfg.show_aspect_ratio {
@@ -1294,7 +1572,7 @@ impl AppUi {
                 }
             }
 
-            let dim_hint = format!("{} × {} px", vd.width, vd.height);
+            let dim_hint = format!("{:.0} × {:.0} px", view_w, view_h);
             let dim_r = D2D_RECT_F {
                 left: canvas_box.right - 110.0,
                 top: sw_y,
@@ -1343,13 +1621,13 @@ impl AppUi {
             }
         }
 
-        // Bottom controls strip (frameless, condensed single row: W H X Y ↻ | + presets)
-        let ctrl_top = canvas_box.bottom + 6.0;
+        // Bottom controls strip (clean single row: W H X Y ↻ | + presets)
+        let ctrl_top = canvas_box.bottom + 8.0;
         unsafe {
             rt.DrawLine(
                 D2D_POINT_2F { x: body.left, y: ctrl_top },
                 D2D_POINT_2F { x: body.right, y: ctrl_top },
-                b_border,
+                b_hairline,
                 1.0,
                 None,
             );
@@ -1377,14 +1655,22 @@ impl AppUi {
             ]
         };
 
-        let row_top = ctrl_top + 10.0;
-        let row_bot = row_top + 26.0;
-        let row_h = 26.0;
+        let row_top = ctrl_top + 12.0;
+        let row_bot = row_top + 28.0;
+        let row_h = 28.0;
         let mut fx = body.left;
         let max_px = body.right;
 
+        let scrubbing_field = match self.active_slider {
+            ActiveSlider::NumericScrub { field, .. } => Some(field),
+            _ => None,
+        };
+        let is_dragging = !matches!(self.active_slider, ActiveSlider::None)
+            || self.drag_mode != AreaDragMode::None;
+
         for (field, label, val) in &fields {
             let is_editing = self.editing_field == Some(*field);
+            let is_scrubbing = scrubbing_field == Some(*field);
             let txt = if is_editing {
                 format!("{}|", self.editing_text)
             } else {
@@ -1403,15 +1689,20 @@ impl AppUi {
                 right: fx + fw,
                 bottom: row_bot,
             };
-            let hovered = !cfg.area_locked && pt_in_rect(self.mouse_x, self.mouse_y, box_r);
-            if hovered || is_editing {
-                draw_round_fill(rt, box_r, 6.0, b_hover);
-            }
+            let hovered =
+                !cfg.area_locked && !is_dragging && pt_in_rect(self.mouse_x, self.mouse_y, box_r);
+            draw_round_fill(rt, box_r, 6.0, b_surface_subtle);
             draw_round_stroke(
                 rt,
                 box_r,
                 6.0,
-                if is_editing { b_accent } else { b_border },
+                if is_editing || is_scrubbing {
+                    b_accent
+                } else if hovered {
+                    b_sec
+                } else {
+                    b_border
+                },
                 1.0,
             );
             if *field == NumericField::Rotation {
@@ -1571,37 +1862,45 @@ impl AppUi {
         b_accent: &ID2D1SolidColorBrush,
         b_err: &ID2D1SolidColorBrush,
     ) {
-        // Header row: Installed | Browse switcher on left, actions on right
-        let sw1 = self.draw_pill_button(
-            rt,
-            body.left,
-            body.top,
-            72.0,
-            26.0,
-            "Installed",
-            self.plugin_view == PluginView::Installed,
-            HitAction::SwitchPluginView(PluginView::Installed),
-            b_hover,
-            b_border,
-            b_accent,
-            b_text,
-            b_sec,
-        );
-        let _ = self.draw_pill_button(
-            rt,
-            sw1 + 6.0,
-            body.top,
-            66.0,
-            26.0,
-            "Browse",
-            self.plugin_view == PluginView::Browse,
-            HitAction::SwitchPluginView(PluginView::Browse),
-            b_hover,
-            b_border,
-            b_accent,
-            b_text,
-            b_sec,
-        );
+        // Header row: segmented Installed | Browse switcher on left, actions on right
+        let seg_r = D2D_RECT_F {
+            left: body.left,
+            top: body.top,
+            right: body.left + 144.0,
+            bottom: body.top + 26.0,
+        };
+        draw_round_fill(rt, seg_r, 6.0, b_surface);
+        draw_round_stroke(rt, seg_r, 6.0, b_border, 1.0);
+        let psegs = [
+            (PluginView::Installed, "Installed", body.left + 2.0, 72.0),
+            (PluginView::Browse, "Browse", body.left + 76.0, 66.0),
+        ];
+        for (pv, lbl, sx, sw) in psegs {
+            let sr = D2D_RECT_F {
+                left: sx,
+                top: body.top + 2.0,
+                right: sx + sw,
+                bottom: body.top + 24.0,
+            };
+            let is_act = self.plugin_view == pv;
+            let hov = pt_in_rect(self.mouse_x, self.mouse_y, sr);
+            if is_act {
+                draw_round_fill(rt, sr, 4.5, b_hover);
+                draw_round_stroke(rt, sr, 4.5, b_border, 1.0);
+            } else if hov {
+                draw_round_fill(rt, sr, 4.5, b_hover);
+            }
+            let fmt = if is_act {
+                &self.fmt_body_semi_center
+            } else {
+                &self.fmt_body_center
+            };
+            draw_text(rt, lbl, fmt, sr, if is_act || hov { b_text } else { b_sec });
+            self.hits.push(HitRect {
+                rect: sr,
+                action: HitAction::SwitchPluginView(pv),
+            });
+        }
 
         let _ = self.draw_pill_button(
             rt,
@@ -1659,6 +1958,88 @@ impl AppUi {
             return;
         }
 
+        let cfg = self.state.config.read().clone();
+        let ac = &cfg.anti_chatter;
+        let cal_active = self.state.cal_active.load(Ordering::Relaxed);
+        let cal_pct = self.state.cal_progress_pct.load(Ordering::Relaxed);
+        self.state
+            .filter_preview_active
+            .store(ac.enabled && ac.show_preview, Ordering::Relaxed);
+
+        let list_clip = D2D_RECT_F {
+            left: body.left,
+            top: body.top + 34.0,
+            right: body.right,
+            bottom: body.bottom,
+        };
+
+        // Clamp plugin_scroll_y to actual content height so cards can never scroll off-screen forever
+        let is_hidden = |id: &str| cfg.hidden_plugins.iter().any(|h| h == id);
+        let ac_h = if is_hidden("builtin:anti_chatter") {
+            0.0
+        } else if !ac.enabled {
+            56.0
+        } else if ac.show_preview {
+            228.0
+        } else {
+            148.0
+        };
+        let rs_h = if is_hidden("builtin:resampler") {
+            0.0
+        } else if !cfg.resampler.enabled {
+            56.0
+        } else {
+            176.0
+        };
+        let ov_h = if is_hidden("builtin:overlay") {
+            0.0
+        } else if !cfg.overlay.enabled {
+            56.0
+        } else {
+            446.0
+        };
+        let ext_h: f32 = self
+            .plugins_list
+            .iter()
+            .filter(|p| !is_hidden(&p.type_name))
+            .map(|p| {
+                let en = cfg
+                    .plugins
+                    .iter()
+                    .find(|s| s.type_name == p.type_name)
+                    .map(|s| s.enabled)
+                    .unwrap_or(false);
+                60.0 + if en { p.properties.len() as f32 * 34.0 } else { 0.0 }
+            })
+            .sum();
+        let hidden_count = {
+            let mut n = 0usize;
+            for id in ["builtin:anti_chatter", "builtin:resampler", "builtin:overlay"] {
+                if is_hidden(id) {
+                    n += 1;
+                }
+            }
+            for p in &self.plugins_list {
+                if is_hidden(&p.type_name) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        let hidden_h = if hidden_count == 0 {
+            0.0
+        } else {
+            34.0 + if self.show_hidden_plugins {
+                hidden_count as f32 * 50.0
+            } else {
+                0.0
+            }
+        };
+        let total_content_h = 8.0 + ac_h + rs_h + ov_h + ext_h + hidden_h;
+        let view_h = (list_clip.bottom - list_clip.top).max(1.0);
+        let max_scroll = (total_content_h - view_h).max(0.0);
+        self.plugin_scroll_y = self.plugin_scroll_y.clamp(0.0, max_scroll);
+
         let mut y = body.top + 38.0 - self.plugin_scroll_y;
 
         if let Some(err) = self.state.plugin_host.last_error() {
@@ -1677,20 +2058,6 @@ impl AppUi {
             y += 24.0;
         }
 
-        let cfg = self.state.config.read().clone();
-        let ac = &cfg.anti_chatter;
-        let cal_active = self.state.cal_active.load(Ordering::Relaxed);
-        let cal_pct = self.state.cal_progress_pct.load(Ordering::Relaxed);
-        self.state
-            .filter_preview_active
-            .store(ac.enabled && ac.show_preview, Ordering::Relaxed);
-
-        let list_clip = D2D_RECT_F {
-            left: body.left,
-            top: body.top + 34.0,
-            right: body.right,
-            bottom: body.bottom,
-        };
         unsafe {
             rt.PushAxisAlignedClip(
                 &list_clip,
@@ -1699,6 +2066,7 @@ impl AppUi {
         }
 
         // Anti-Chatter plugin card
+        if !is_hidden("builtin:anti_chatter") {
         let ac_card_h = if !ac.enabled {
             46.0
         } else if ac.show_preview {
@@ -1713,6 +2081,8 @@ impl AppUi {
             bottom: y + ac_card_h,
         };
         if ac_card.bottom >= list_clip.top && ac_card.top <= list_clip.bottom {
+            self.plugin_card_rects
+                .push((ac_card, "builtin:anti_chatter".to_string()));
             draw_round_fill(rt, ac_card, 8.0, b_surface);
             draw_round_stroke(rt, ac_card, 8.0, b_border, 1.0);
 
@@ -1762,11 +2132,11 @@ impl AppUi {
             if ac.enabled {
                 let (still_ms, fast_ms) = estimate_delays_ms(ac.min_cutoff, ac.beta);
 
-                // Row 1: Min cutoff slider + still delay
+                // Row 1: Chatter filter slider + still delay
                 let r1_y = ac_card.top + 48.0;
                 draw_text(
                     rt,
-                    "Min cutoff",
+                    "Chatter filter",
                     &self.fmt_small,
                     D2D_RECT_F {
                         left: ac_card.left + 16.0,
@@ -1803,11 +2173,11 @@ impl AppUi {
                     b_sec,
                 );
 
-                // Row 2: Speed response (beta) slider + fast jump delay
+                // Row 2: Snap speed slider + fast jump delay
                 let r2_y = ac_card.top + 76.0;
                 draw_text(
                     rt,
-                    "Speed response",
+                    "Snap speed",
                     &self.fmt_small,
                     D2D_RECT_F {
                         left: ac_card.left + 16.0,
@@ -1987,8 +2357,10 @@ impl AppUi {
             }
         }
         y += ac_card_h + 10.0;
+        }
 
         // Temporal Resampler plugin card
+        if !is_hidden("builtin:resampler") {
         let rs = &cfg.resampler;
         let auto_mon_hz = {
             let mons = self.state.monitors.read();
@@ -2024,6 +2396,8 @@ impl AppUi {
             bottom: y + rs_card_h,
         };
         if rs_card.bottom >= list_clip.top && rs_card.top <= list_clip.bottom {
+            self.plugin_card_rects
+                .push((rs_card, "builtin:resampler".to_string()));
             draw_round_fill(rt, rs_card, 8.0, b_surface);
             draw_round_stroke(rt, rs_card, 8.0, b_border, 1.0);
 
@@ -2258,10 +2632,599 @@ impl AppUi {
             }
         }
         y += rs_card_h + 10.0;
+        }
+
+        // Radial Follow Smoothing plugin card
+        if !is_hidden("builtin:radial_follow") {
+            let rf = &cfg.radial_follow;
+            let rf_card_h = if !rf.enabled { 46.0 } else { 136.0 };
+            let rf_card = D2D_RECT_F {
+                left: list_clip.left,
+                top: y,
+                right: list_clip.right,
+                bottom: y + rf_card_h,
+            };
+            if rf_card.bottom >= list_clip.top && rf_card.top <= list_clip.bottom {
+                self.plugin_card_rects
+                    .push((rf_card, "builtin:radial_follow".to_string()));
+                draw_round_fill(rt, rf_card, 8.0, b_surface);
+                draw_round_stroke(rt, rf_card, 8.0, b_border, 1.0);
+
+                let tog_r = D2D_RECT_F {
+                    left: rf_card.left + 14.0,
+                    top: rf_card.top + 14.0,
+                    right: rf_card.left + 46.0,
+                    bottom: rf_card.top + 32.0,
+                };
+                draw_toggle(rt, tog_r, rf.enabled, b_border, b_accent, b_surface);
+                self.hits.push(HitRect {
+                    rect: tog_r,
+                    action: HitAction::ToggleRadialFollow,
+                });
+
+                draw_text(
+                    rt,
+                    "Radial Follow",
+                    &self.fmt_body,
+                    D2D_RECT_F {
+                        left: rf_card.left + 56.0,
+                        top: rf_card.top + 6.0,
+                        right: rf_card.left + 260.0,
+                        bottom: rf_card.top + 26.0,
+                    },
+                    b_text,
+                );
+                let rf_ms = estimate_radial_follow_delay_ms(rf.smoothing);
+                let rf_sub = if rf.enabled {
+                    format!(
+                        "{:.1}-{:.1} mm leash · +{:.2} ms ring · +0.00 ms fast snap",
+                        rf.inner_radius_mm, rf.outer_radius_mm, rf_ms
+                    )
+                } else {
+                    "Smooths small movements without slowing fast jumps".to_string()
+                };
+                draw_text(
+                    rt,
+                    &rf_sub,
+                    &self.fmt_small,
+                    D2D_RECT_F {
+                        left: rf_card.left + 56.0,
+                        top: rf_card.top + 24.0,
+                        right: rf_card.right - 14.0,
+                        bottom: rf_card.top + 42.0,
+                    },
+                    b_hint,
+                );
+
+                if rf.enabled {
+                    let tx = rf_card.left + 116.0;
+                    let tw = 190.0_f32.min((rf_card.right - 200.0 - tx).max(90.0));
+                    let rows: [(u8, &str, f32, String); 3] = [
+                        (
+                            0,
+                            "Inner radius",
+                            (rf.inner_radius_mm / 5.0).clamp(0.0, 1.0),
+                            format!("{:.2} mm  (+0.00 ms moving)", rf.inner_radius_mm),
+                        ),
+                        (
+                            1,
+                            "Outer radius",
+                            ((rf.outer_radius_mm - 0.5) / 14.5).clamp(0.0, 1.0),
+                            format!("{:.1} mm  (+0.00 ms snap)", rf.outer_radius_mm),
+                        ),
+                        (
+                            2,
+                            "Smoothing",
+                            ((rf.smoothing - 0.05) / 0.95).clamp(0.0, 1.0),
+                            format!("{:.2}  (+{:.2} ms ring)", rf.smoothing, rf_ms),
+                        ),
+                    ];
+                    for (idx, (kind, lbl, frac, val_txt)) in rows.into_iter().enumerate() {
+                        let ry = rf_card.top + 48.0 + idx as f32 * 28.0;
+                        draw_text(
+                            rt,
+                            lbl,
+                            &self.fmt_small,
+                            D2D_RECT_F {
+                                left: rf_card.left + 16.0,
+                                top: ry,
+                                right: rf_card.left + 112.0,
+                                bottom: ry + 22.0,
+                            },
+                            b_sec,
+                        );
+                        let tr = D2D_RECT_F {
+                            left: tx,
+                            top: ry + 3.0,
+                            right: tx + tw,
+                            bottom: ry + 19.0,
+                        };
+                        draw_slider(rt, tr, frac, b_border, b_accent);
+                        self.hits.push(HitRect {
+                            rect: tr,
+                            action: HitAction::StartRfSlider {
+                                kind,
+                                track_x: tx,
+                                track_w: tw,
+                            },
+                        });
+                        draw_text(
+                            rt,
+                            &val_txt,
+                            &self.fmt_small,
+                            D2D_RECT_F {
+                                left: tx + tw + 10.0,
+                                top: ry,
+                                right: rf_card.right - 12.0,
+                                bottom: ry + 22.0,
+                            },
+                            b_sec,
+                        );
+                    }
+                }
+            }
+            y += rf_card_h + 10.0;
+        }
+
+
+        // Built-in OBS Tablet Overlay card
+        if !is_hidden("builtin:overlay") {
+            let ov = &cfg.overlay;
+            let ov_card_h = if !ov.enabled { 46.0 } else { 436.0 };
+            let ov_card = D2D_RECT_F {
+                left: list_clip.left,
+                top: y,
+                right: list_clip.right,
+                bottom: y + ov_card_h,
+            };
+            if ov_card.bottom >= list_clip.top && ov_card.top <= list_clip.bottom {
+                self.plugin_card_rects
+                    .push((ov_card, "builtin:overlay".to_string()));
+                draw_round_fill(rt, ov_card, 8.0, b_surface);
+                draw_round_stroke(rt, ov_card, 8.0, b_border, 1.0);
+
+                let tog_r = D2D_RECT_F {
+                    left: ov_card.left + 14.0,
+                    top: ov_card.top + 14.0,
+                    right: ov_card.left + 46.0,
+                    bottom: ov_card.top + 32.0,
+                };
+                draw_toggle(rt, tog_r, ov.enabled, b_border, b_accent, b_surface);
+                self.hits.push(HitRect {
+                    rect: tog_r,
+                    action: HitAction::ToggleNativeOverlay,
+                });
+
+                draw_text(
+                    rt,
+                    "Tablet Overlay",
+                    &self.fmt_body,
+                    D2D_RECT_F {
+                        left: ov_card.left + 56.0,
+                        top: ov_card.top + 6.0,
+                        right: ov_card.left + 220.0,
+                        bottom: ov_card.top + 26.0,
+                    },
+                    b_text,
+                );
+
+                let (src_w, src_h) = if ov.active_area_only {
+                    (cfg.tablet_area.width.max(1.0), cfg.tablet_area.height.max(1.0))
+                } else {
+                    self.tablet_dims_mm()
+                };
+                let obs_w = 360u32;
+                let obs_h = ((obs_w as f32) / (src_w / src_h).max(0.1)).round().max(1.0) as u32;
+                let ov_sub = if ov.enabled {
+                    format!("http://localhost:{}/  ·  OBS {}×{} px", ov.port, obs_w, obs_h)
+                } else {
+                    "Live tablet input overlay for OBS".to_string()
+                };
+                draw_text(
+                    rt,
+                    &ov_sub,
+                    &self.fmt_small,
+                    D2D_RECT_F {
+                        left: ov_card.left + 56.0,
+                        top: ov_card.top + 24.0,
+                        right: ov_card.right - 168.0,
+                        bottom: ov_card.top + 42.0,
+                    },
+                    b_hint,
+                );
+
+                if ov.enabled {
+                    let copied = self
+                        .overlay_copied_at
+                        .map(|t| t.elapsed().as_secs_f32() < 1.5)
+                        .unwrap_or(false);
+                    let _ = self.draw_pill_button(
+                        rt,
+                        ov_card.right - 92.0,
+                        ov_card.top + 11.0,
+                        80.0,
+                        24.0,
+                        if copied { "Copied" } else { "Copy URL" },
+                        copied,
+                        HitAction::CopyOverlayUrl,
+                        b_hover,
+                        b_border,
+                        b_accent,
+                        b_text,
+                        b_sec,
+                    );
+
+                    // Live visual preview stage showing exact bg, border, corners, trail, and cursor
+                    let pv_stage = D2D_RECT_F {
+                        left: ov_card.left + 16.0,
+                        top: ov_card.top + 48.0,
+                        right: ov_card.right - 16.0,
+                        bottom: ov_card.top + 158.0,
+                    };
+                    let pv_bg_col = D2D1_COLOR_F { r: 0.03, g: 0.03, b: 0.035, a: 1.0 };
+                    unsafe {
+                        if let Ok(b_pv_bg) = rt.CreateSolidColorBrush(&pv_bg_col, None) {
+                            draw_round_fill(rt, pv_stage, 6.0, &b_pv_bg);
+                        }
+                    }
+                    draw_round_stroke(rt, pv_stage, 6.0, b_border, 1.0);
+
+                    // Fit overlay rectangle to active area / tablet aspect ratio inside preview stage
+                    let pv_avail_w = (pv_stage.right - pv_stage.left - 24.0).max(40.0);
+                    let pv_avail_h = (pv_stage.bottom - pv_stage.top - 18.0).max(30.0);
+                    let pv_aspect = (src_w / src_h).clamp(0.4, 3.0);
+                    let (box_w, box_h) = if pv_avail_w / pv_avail_h > pv_aspect {
+                        (pv_avail_h * pv_aspect, pv_avail_h)
+                    } else {
+                        (pv_avail_w, pv_avail_w / pv_aspect)
+                    };
+                    let bx = (pv_stage.left + pv_stage.right - box_w) * 0.5;
+                    let by = (pv_stage.top + pv_stage.bottom - box_h) * 0.5;
+                    let ov_r = D2D_RECT_F {
+                        left: bx,
+                        top: by,
+                        right: bx + box_w,
+                        bottom: by + box_h,
+                    };
+                    let corner_rad = if ov.corners_rounded {
+                        (box_w.min(box_h) * 0.09).clamp(3.0, 10.0)
+                    } else {
+                        0.0
+                    };
+
+                    // Subtle checkerboard behind overlay box so background opacity is clearly visible
+                    unsafe {
+                        let chk_col = D2D1_COLOR_F { r: 0.14, g: 0.14, b: 0.16, a: 1.0 };
+                        if let Ok(b_chk) = rt.CreateSolidColorBrush(&chk_col, None) {
+                            let cell = 8.0f32;
+                            let cols = (box_w / cell).ceil() as i32;
+                            let rows = (box_h / cell).ceil() as i32;
+                            for r_i in 0..rows {
+                                for c_i in 0..cols {
+                                    if (r_i + c_i) % 2 == 0 {
+                                        let cr = D2D_RECT_F {
+                                            left: (bx + c_i as f32 * cell).min(ov_r.right),
+                                            top: (by + r_i as f32 * cell).min(ov_r.bottom),
+                                            right: (bx + (c_i + 1) as f32 * cell).min(ov_r.right),
+                                            bottom: (by + (r_i + 1) as f32 * cell).min(ov_r.bottom),
+                                        };
+                                        rt.FillRectangle(&cr, &b_chk);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Overlay background fill
+                        let (bgr, bgg, bgb) = parse_hex_rgb(&ov.bg_color).unwrap_or((0x4d, 0x4d, 0x4d));
+                        let bg_c = D2D1_COLOR_F {
+                            r: bgr as f32 / 255.0,
+                            g: bgg as f32 / 255.0,
+                            b: bgb as f32 / 255.0,
+                            a: ov.bg_opacity as f32 / 255.0,
+                        };
+                        if let Ok(b_ov_bg) = rt.CreateSolidColorBrush(&bg_c, None) {
+                            if corner_rad > 0.5 {
+                                draw_round_fill(rt, ov_r, corner_rad, &b_ov_bg);
+                            } else {
+                                rt.FillRectangle(&ov_r, &b_ov_bg);
+                            }
+                        }
+
+                        // Overlay border stroke
+                        if ov.border_width > 0.05 && ov.border_opacity > 0 {
+                            let (brr, brg, brb) = parse_hex_rgb(&ov.border_color).unwrap_or((255, 255, 255));
+                            let br_c = D2D1_COLOR_F {
+                                r: brr as f32 / 255.0,
+                                g: brg as f32 / 255.0,
+                                b: brb as f32 / 255.0,
+                                a: ov.border_opacity as f32 / 255.0,
+                            };
+                            if let Ok(b_ov_br) = rt.CreateSolidColorBrush(&br_c, None) {
+                                let sw = ov.border_width.clamp(0.5, 8.0);
+                                if corner_rad > 0.5 {
+                                    draw_round_stroke(rt, ov_r, corner_rad, &b_ov_br, sw);
+                                } else {
+                                    rt.DrawRectangle(&ov_r, &b_ov_br, sw, None);
+                                }
+                            }
+                        }
+
+                        // Demo trail stroke (scales with trail_length_ms, trail_width, Raw vs Smooth)
+                        let steps = if ov.trail_smooth { 24usize } else { 9usize };
+                        let mut stroke_pts: Vec<(f32, f32)> = Vec::with_capacity(steps);
+                        for i in 0..steps {
+                            let t = i as f32 / (steps - 1) as f32;
+                            let nx = 0.14 + 0.72 * t;
+                            let ny = 0.50 + 0.28 * (t * std::f32::consts::TAU - 0.6).sin();
+                            stroke_pts.push((bx + nx * box_w, by + ny * box_h));
+                        }
+                        if ov.trail_length_ms > 0 {
+                            let (tr, tg, tb) = parse_hex_rgb(&ov.trail_color).unwrap_or((255, 255, 255));
+                            let len_frac = (ov.trail_length_ms as f32 / 600.0).clamp(0.25, 1.0);
+                            let start_i = ((1.0 - len_frac) * (steps - 1) as f32) as usize;
+                            for i in (start_i + 1)..steps {
+                                let frac = (i - start_i) as f32 / (steps - 1 - start_i).max(1) as f32;
+                                let tc = D2D1_COLOR_F {
+                                    r: tr as f32 / 255.0,
+                                    g: tg as f32 / 255.0,
+                                    b: tb as f32 / 255.0,
+                                    a: frac.clamp(0.08, 1.0),
+                                };
+                                if let Ok(b_tr) = rt.CreateSolidColorBrush(&tc, None) {
+                                    let p_boost = if ov.show_pressure { 1.0 + frac * 0.9 } else { 1.0 };
+                                    let lw = (ov.trail_width * 0.65 * p_boost).clamp(1.0, 9.0);
+                                    rt.DrawLine(
+                                        D2D_POINT_2F { x: stroke_pts[i - 1].0, y: stroke_pts[i - 1].1 },
+                                        D2D_POINT_2F { x: stroke_pts[i].0, y: stroke_pts[i].1 },
+                                        &b_tr,
+                                        lw,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+
+                        // Cursor dot (at end of demo stroke, or live pen position if pen is in range!)
+                        let (dot_x, dot_y) = if self.state.pen_in_range.load(Ordering::Relaxed) {
+                            let pmx = self.state.pen_mm_x_x100.load(Ordering::Relaxed) as f32 / 100.0;
+                            let pmy = self.state.pen_mm_y_x100.load(Ordering::Relaxed) as f32 / 100.0;
+                            let (nx, ny) = if ov.active_area_only {
+                                let rad = -cfg.tablet_area.rotation.to_radians();
+                                let dx = pmx - cfg.tablet_area.x;
+                                let dy = pmy - cfg.tablet_area.y;
+                                let rx = dx * rad.cos() - dy * rad.sin();
+                                let ry = dx * rad.sin() + dy * rad.cos();
+                                (
+                                    (rx / cfg.tablet_area.width.max(1.0) + 0.5).clamp(0.0, 1.0),
+                                    (ry / cfg.tablet_area.height.max(1.0) + 0.5).clamp(0.0, 1.0),
+                                )
+                            } else {
+                                let (tw_m, th_m) = self.tablet_dims_mm();
+                                ((pmx / tw_m.max(1.0)).clamp(0.0, 1.0), (pmy / th_m.max(1.0)).clamp(0.0, 1.0))
+                            };
+                            (bx + nx * box_w, by + ny * box_h)
+                        } else {
+                            *stroke_pts.last().unwrap()
+                        };
+                        let (cr, cg, cb) = parse_hex_rgb(&ov.cursor_color).unwrap_or((255, 255, 255));
+                        let cur_c = D2D1_COLOR_F {
+                            r: cr as f32 / 255.0,
+                            g: cg as f32 / 255.0,
+                            b: cb as f32 / 255.0,
+                            a: 1.0,
+                        };
+                        if let Ok(b_cur) = rt.CreateSolidColorBrush(&cur_c, None) {
+                            let dot = D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: dot_x, y: dot_y },
+                                radiusX: 3.6,
+                                radiusY: 3.6,
+                            };
+                            rt.FillEllipse(&dot, &b_cur);
+                            if ov.show_pressure {
+                                let ring = D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: dot_x, y: dot_y },
+                                    radiusX: 7.5,
+                                    radiusY: 7.5,
+                                };
+                                rt.DrawEllipse(&ring, &b_cur, 1.2, None);
+                            }
+                        }
+                    }
+
+                    // Row 1: Presets
+                    let r1_y = ov_card.top + 168.0;
+                    draw_text(
+                        rt,
+                        "Presets",
+                        &self.fmt_small,
+                        D2D_RECT_F { left: ov_card.left + 16.0, top: r1_y + 2.0, right: ov_card.left + 108.0, bottom: r1_y + 22.0 },
+                        b_sec,
+                    );
+                    let mut px = ov_card.left + 116.0;
+                    for (pi, plbl, pw) in [
+                        (0u8, "Default", 60.0),
+                        (1u8, "Cursor only", 80.0),
+                        (2u8, "Dot only", 64.0),
+                    ] {
+                        px = self.draw_pill_button(
+                            rt,
+                            px,
+                            r1_y,
+                            pw,
+                            22.0,
+                            plbl,
+                            false,
+                            HitAction::ApplyOverlayPreset(pi),
+                            b_hover,
+                            b_border,
+                            b_accent,
+                            b_text,
+                            b_sec,
+                        ) + 5.0;
+                    }
+
+                    // Row 2: Color swatches (Cursor, Trail, Background, Border)
+                    let r2_y = ov_card.top + 198.0;
+                    draw_text(
+                        rt,
+                        "Colors",
+                        &self.fmt_small,
+                        D2D_RECT_F { left: ov_card.left + 16.0, top: r2_y + 2.0, right: ov_card.left + 108.0, bottom: r2_y + 22.0 },
+                        b_sec,
+                    );
+                    let mut cx = ov_card.left + 116.0;
+                    let c_items = [
+                        (0u8, "Cursor", ov.cursor_color.as_str()),
+                        (1u8, "Trail", ov.trail_color.as_str()),
+                        (2u8, "Bg", ov.bg_color.as_str()),
+                        (3u8, "Border", ov.border_color.as_str()),
+                    ];
+                    for (ci, clbl, hex) in c_items {
+                        let sw_r = D2D_RECT_F { left: cx, top: r2_y + 2.0, right: cx + 18.0, bottom: r2_y + 20.0 };
+                        let (r, g, b) = parse_hex_rgb(hex).unwrap_or((255, 255, 255));
+                        let col = D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a: 1.0 };
+                        unsafe {
+                            if let Ok(br) = rt.CreateSolidColorBrush(&col, None) {
+                                draw_round_fill(rt, sw_r, 4.0, &br);
+                            }
+                        }
+                        draw_round_stroke(rt, sw_r, 4.0, b_border, 1.0);
+                        let lw = (clbl.len() as f32 * 6.5) + 6.0;
+                        draw_text(
+                            rt,
+                            clbl,
+                            &self.fmt_small,
+                            D2D_RECT_F { left: cx + 23.0, top: r2_y + 2.0, right: cx + 23.0 + lw, bottom: r2_y + 20.0 },
+                            b_sec,
+                        );
+                        self.hits.push(HitRect {
+                            rect: D2D_RECT_F { left: cx, top: r2_y, right: cx + 23.0 + lw, bottom: r2_y + 22.0 },
+                            action: HitAction::PickOverlayColor(ci),
+                        });
+                        cx += 23.0 + lw + 10.0;
+                    }
+
+                    // Rows 3..7: Sliders (Trail length, Trail width, Border width, Bg opacity, Border opacity)
+                    let tx = ov_card.left + 116.0;
+                    let tw = 190.0_f32.min((ov_card.right - 160.0 - tx).max(90.0));
+                    let sliders = [
+                        (
+                            0u8,
+                            "Trail length",
+                            (ov.trail_length_ms as f32 / 2000.0).clamp(0.0, 1.0),
+                            if ov.trail_length_ms == 0 {
+                                "Off".to_string()
+                            } else {
+                                format!("{} ms", ov.trail_length_ms)
+                            },
+                        ),
+                        (
+                            1u8,
+                            "Trail width",
+                            ((ov.trail_width - 1.0) / 11.0).clamp(0.0, 1.0),
+                            format!("{:.1} px", ov.trail_width),
+                        ),
+                        (
+                            2u8,
+                            "Border width",
+                            (ov.border_width / 8.0).clamp(0.0, 1.0),
+                            if ov.border_width <= 0.05 {
+                                "Off".to_string()
+                            } else {
+                                format!("{:.1} px", ov.border_width)
+                            },
+                        ),
+                        (
+                            3u8,
+                            "Bg opacity",
+                            ov.bg_opacity as f32 / 255.0,
+                            format!("{:.0}%", ov.bg_opacity as f32 / 2.55),
+                        ),
+                        (
+                            4u8,
+                            "Border opacity",
+                            ov.border_opacity as f32 / 255.0,
+                            format!("{:.0}%", ov.border_opacity as f32 / 2.55),
+                        ),
+                    ];
+                    for (idx, (kind, lbl, frac, val_str)) in sliders.into_iter().enumerate() {
+                        let ry = ov_card.top + 228.0 + idx as f32 * 28.0;
+                        draw_text(
+                            rt,
+                            lbl,
+                            &self.fmt_small,
+                            D2D_RECT_F { left: ov_card.left + 16.0, top: ry, right: ov_card.left + 112.0, bottom: ry + 22.0 },
+                            b_sec,
+                        );
+                        let tr = D2D_RECT_F { left: tx, top: ry + 3.0, right: tx + tw, bottom: ry + 19.0 };
+                        draw_slider(rt, tr, frac, b_border, b_accent);
+                        self.hits.push(HitRect {
+                            rect: tr,
+                            action: HitAction::StartOverlaySlider { kind, track_x: tx, track_w: tw },
+                        });
+                        draw_text(
+                            rt,
+                            &val_str,
+                            &self.fmt_small,
+                            D2D_RECT_F { left: tx + tw + 10.0, top: ry, right: ov_card.right - 12.0, bottom: ry + 22.0 },
+                            b_sec,
+                        );
+                    }
+
+                    // Row 8: Style (Raw | Smooth) & Corners (Rounded | Sharp)
+                    let r8_y = ov_card.top + 370.0;
+                    draw_text(
+                        rt,
+                        "Style",
+                        &self.fmt_small,
+                        D2D_RECT_F { left: ov_card.left + 16.0, top: r8_y + 2.0, right: ov_card.left + 108.0, bottom: r8_y + 22.0 },
+                        b_sec,
+                    );
+                    let s1 = self.draw_pill_button(rt, tx, r8_y, 50.0, 22.0, "Raw", !ov.trail_smooth, HitAction::SetOverlaySmooth(false), b_hover, b_border, b_accent, b_text, b_sec);
+                    let s2 = self.draw_pill_button(rt, s1 + 4.0, r8_y, 64.0, 22.0, "Smooth", ov.trail_smooth, HitAction::SetOverlaySmooth(true), b_hover, b_border, b_accent, b_text, b_sec);
+                    draw_text(
+                        rt,
+                        "Corners",
+                        &self.fmt_small,
+                        D2D_RECT_F { left: s2 + 16.0, top: r8_y + 2.0, right: s2 + 72.0, bottom: r8_y + 22.0 },
+                        b_sec,
+                    );
+                    let c1 = self.draw_pill_button(rt, s2 + 74.0, r8_y, 66.0, 22.0, "Rounded", ov.corners_rounded, HitAction::SetOverlayRounded(true), b_hover, b_border, b_accent, b_text, b_sec);
+                    let _ = self.draw_pill_button(rt, c1 + 4.0, r8_y, 54.0, 22.0, "Sharp", !ov.corners_rounded, HitAction::SetOverlayRounded(false), b_hover, b_border, b_accent, b_text, b_sec);
+
+                    // Row 9: Active area only + Show pressure toggles
+                    let r9_y = ov_card.top + 402.0;
+                    let t1 = D2D_RECT_F { left: ov_card.left + 16.0, top: r9_y + 1.0, right: ov_card.left + 48.0, bottom: r9_y + 19.0 };
+                    draw_toggle(rt, t1, ov.active_area_only, b_border, b_accent, b_surface);
+                    self.hits.push(HitRect { rect: t1, action: HitAction::ToggleOverlayAreaOnly });
+                    draw_text(
+                        rt,
+                        "Active area only",
+                        &self.fmt_small,
+                        D2D_RECT_F { left: ov_card.left + 56.0, top: r9_y, right: ov_card.left + 170.0, bottom: r9_y + 20.0 },
+                        b_sec,
+                    );
+                    let t2 = D2D_RECT_F { left: ov_card.left + 178.0, top: r9_y + 1.0, right: ov_card.left + 210.0, bottom: r9_y + 19.0 };
+                    draw_toggle(rt, t2, ov.show_pressure, b_border, b_accent, b_surface);
+                    self.hits.push(HitRect { rect: t2, action: HitAction::ToggleOverlayShowPressure });
+                    draw_text(
+                        rt,
+                        "Show pressure",
+                        &self.fmt_small,
+                        D2D_RECT_F { left: ov_card.left + 218.0, top: r9_y, right: ov_card.right - 12.0, bottom: r9_y + 20.0 },
+                        b_sec,
+                    );
+                }
+            }
+            y += ov_card_h + 10.0;
+        }
 
         let plugins = self.plugins_list.clone();
 
-        for plug in plugins {
+        for plug in &plugins {
+            if is_hidden(&plug.type_name) {
+                continue;
+            }
             let saved = cfg.plugins.iter().find(|p| p.type_name == plug.type_name);
             let enabled = saved.map(|p| p.enabled).unwrap_or(false);
             let card_h = 50.0 + if enabled { plug.properties.len() as f32 * 34.0 } else { 0.0 };
@@ -2274,6 +3237,8 @@ impl AppUi {
             };
 
             if card.bottom >= body.top + 38.0 && card.top <= body.bottom {
+                self.plugin_card_rects
+                    .push((card, plug.type_name.clone()));
                 draw_round_fill(rt, card, 8.0, b_surface);
                 draw_round_stroke(rt, card, 8.0, b_border, 1.0);
 
@@ -2415,6 +3380,135 @@ impl AppUi {
             y += card_h + 10.0;
         }
 
+        // Collapsible Hidden plugins section at the bottom (right-click any plugin card to hide/unhide)
+        let mut hidden_rows: Vec<(String, String, bool, HitAction)> = Vec::new();
+        if is_hidden("builtin:anti_chatter") {
+            hidden_rows.push((
+                "builtin:anti_chatter".into(),
+                "Anti-Chatter".into(),
+                cfg.anti_chatter.enabled,
+                HitAction::ToggleNativeAntiChatter,
+            ));
+        }
+        if is_hidden("builtin:resampler") {
+            hidden_rows.push((
+                "builtin:resampler".into(),
+                "Temporal Resampler".into(),
+                cfg.resampler.enabled,
+                HitAction::ToggleNativeResampler,
+            ));
+        }
+        if is_hidden("builtin:overlay") {
+            hidden_rows.push((
+                "builtin:overlay".into(),
+                "Tablet Overlay".into(),
+                cfg.overlay.enabled,
+                HitAction::ToggleNativeOverlay,
+            ));
+        }
+        for plug in &plugins {
+            if is_hidden(&plug.type_name) {
+                let en = cfg
+                    .plugins
+                    .iter()
+                    .find(|p| p.type_name == plug.type_name)
+                    .map(|p| p.enabled)
+                    .unwrap_or(false);
+                hidden_rows.push((
+                    plug.type_name.clone(),
+                    plug.display_name.clone(),
+                    en,
+                    HitAction::TogglePlugin(plug.type_name.clone()),
+                ));
+            }
+        }
+        if !hidden_rows.is_empty() {
+            y += 4.0;
+            let hdr_r = D2D_RECT_F {
+                left: list_clip.left,
+                top: y,
+                right: list_clip.right,
+                bottom: y + 26.0,
+            };
+            if hdr_r.bottom >= list_clip.top && hdr_r.top <= list_clip.bottom {
+                let hov = pt_in_rect(self.mouse_x, self.mouse_y, hdr_r);
+                if hov {
+                    draw_round_fill(rt, hdr_r, 6.0, b_hover);
+                }
+                let arrow = if self.show_hidden_plugins { "▾" } else { "▸" };
+                let lbl = format!("{}  Hidden ({})", arrow, hidden_rows.len());
+                draw_text(
+                    rt,
+                    &lbl,
+                    &self.fmt_small,
+                    D2D_RECT_F {
+                        left: hdr_r.left + 8.0,
+                        top: hdr_r.top,
+                        right: hdr_r.right - 8.0,
+                        bottom: hdr_r.bottom,
+                    },
+                    if hov { b_text } else { b_sec },
+                );
+                self.hits.push(HitRect {
+                    rect: hdr_r,
+                    action: HitAction::ToggleHiddenPluginsSection,
+                });
+            }
+            y += 30.0;
+
+            if self.show_hidden_plugins {
+                for (pid, pname, pen, toggle_act) in hidden_rows {
+                    let hr = D2D_RECT_F {
+                        left: list_clip.left,
+                        top: y,
+                        right: list_clip.right,
+                        bottom: y + 42.0,
+                    };
+                    if hr.bottom >= list_clip.top && hr.top <= list_clip.bottom {
+                        self.plugin_card_rects.push((hr, pid));
+                        draw_round_fill(rt, hr, 8.0, b_surface);
+                        draw_round_stroke(rt, hr, 8.0, b_border, 1.0);
+                        let tr = D2D_RECT_F {
+                            left: hr.left + 14.0,
+                            top: hr.top + 12.0,
+                            right: hr.left + 46.0,
+                            bottom: hr.top + 30.0,
+                        };
+                        draw_toggle(rt, tr, pen, b_border, b_accent, b_surface);
+                        self.hits.push(HitRect {
+                            rect: tr,
+                            action: toggle_act,
+                        });
+                        draw_text(
+                            rt,
+                            &pname,
+                            &self.fmt_body,
+                            D2D_RECT_F {
+                                left: hr.left + 56.0,
+                                top: hr.top,
+                                right: hr.right - 130.0,
+                                bottom: hr.bottom,
+                            },
+                            b_sec,
+                        );
+                        draw_text(
+                            rt,
+                            "Right-click to unhide",
+                            &self.fmt_small_right,
+                            D2D_RECT_F {
+                                left: hr.right - 140.0,
+                                top: hr.top,
+                                right: hr.right - 14.0,
+                                bottom: hr.bottom,
+                            },
+                            b_hint,
+                        );
+                    }
+                    y += 50.0;
+                }
+            }
+        }
+
         unsafe {
             rt.PopAxisAlignedClip();
         }
@@ -2528,10 +3622,15 @@ impl AppUi {
             );
         }
 
-        // Compact repo source chips (right-click a repo chip to remove)
+        // Clickable repo source tabs (filters Browse list to the selected repo)
         let repos = self.state.config.read().plugin_repos.clone();
+        if self.selected_repo_idx >= repos.len() {
+            self.selected_repo_idx = 0;
+        }
         let mut rx = body.left;
-        let repo_row_y = body.top + 68.0;
+        let repo_row_y = body.top + 66.0;
+        let mut selected_repo_name = String::new();
+        let mut selected_repo_label = String::new();
         for (ridx, rname) in repos.iter().enumerate() {
             let clean = rname
                 .trim_start_matches("https://github.com/")
@@ -2543,7 +3642,12 @@ impl AppUi {
             } else {
                 clean.rsplit('/').next().unwrap_or(clean)
             };
-            let rw = ((short.len() as f32 * 6.4) + 16.0).clamp(58.0, 160.0);
+            let is_sel = ridx == self.selected_repo_idx;
+            if is_sel {
+                selected_repo_name = rname.clone();
+                selected_repo_label = short.to_string();
+            }
+            let rw = ((short.len() as f32 * 6.6) + 18.0).clamp(62.0, 160.0);
             if rx + rw > body.right {
                 break;
             }
@@ -2551,13 +3655,29 @@ impl AppUi {
                 left: rx,
                 top: repo_row_y,
                 right: rx + rw,
-                bottom: repo_row_y + 20.0,
+                bottom: repo_row_y + 22.0,
             };
-            draw_round_stroke(rt, rr, 5.0, b_border, 1.0);
-            draw_text(rt, short, &self.fmt_small_center, rr, b_hint);
+            let hov = pt_in_rect(self.mouse_x, self.mouse_y, rr);
+            if is_sel || hov {
+                draw_round_fill(rt, rr, 5.0, b_hover);
+            }
+            draw_round_stroke(
+                rt,
+                rr,
+                5.0,
+                if is_sel { b_accent } else { b_border },
+                1.0,
+            );
+            draw_text(
+                rt,
+                short,
+                &self.fmt_small_center,
+                rr,
+                if is_sel || hov { b_text } else { b_sec },
+            );
             self.hits.push(HitRect {
                 rect: rr,
-                action: HitAction::RepoChipNoop(ridx),
+                action: HitAction::SelectPluginRepo(ridx),
             });
             rx += rw + 6.0;
         }
@@ -2620,10 +3740,15 @@ impl AppUi {
             );
         }
 
-        // Partition into "Popular plugins" (top) and "All plugins" when not filtering
+        // Partition into "Popular plugins" (top) and "All plugins" for the selected repo
         let mut popular_indices = Vec::new();
         let mut other_indices = Vec::new();
         for (idx, p) in catalog.iter().enumerate() {
+            if !selected_repo_name.is_empty()
+                && !p.repo_source.eq_ignore_ascii_case(&selected_repo_name)
+            {
+                continue;
+            }
             if !query.is_empty()
                 && !p.name.to_lowercase().contains(&query)
                 && !p.owner.to_lowercase().contains(&query)
@@ -2638,6 +3763,7 @@ impl AppUi {
             }
         }
 
+        let is_empty = popular_indices.is_empty() && other_indices.is_empty();
         let sections: Vec<(&str, Vec<usize>)> = if query.is_empty() && !popular_indices.is_empty() {
             vec![
                 ("Popular plugins", popular_indices),
@@ -2646,6 +3772,26 @@ impl AppUi {
         } else {
             vec![("", other_indices)]
         };
+
+        if is_empty {
+            let empty_msg = if query.is_empty() && !selected_repo_label.is_empty() {
+                format!("No plugins in {} yet", selected_repo_label)
+            } else {
+                "No matching plugins".to_string()
+            };
+            draw_text(
+                rt,
+                &empty_msg,
+                &self.fmt_body_center,
+                D2D_RECT_F {
+                    left: list_clip.left,
+                    top: list_clip.top + 20.0,
+                    right: list_clip.right,
+                    bottom: list_clip.top + 52.0,
+                },
+                b_hint,
+            );
+        }
 
         for (sec_title, indices) in sections {
             if !sec_title.is_empty() {
@@ -2823,12 +3969,12 @@ impl AppUi {
             rt.PushAxisAlignedClip(&body, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
 
-        // Card 1: Appearance (Grey/Black + visual color swatches + up to 5 custom colors + toggles)
+        // Card 1: Appearance (Theme + Color swatches)
         let app_card = D2D_RECT_F {
             left: body.left,
             top: y,
             right: body.right,
-            bottom: y + 234.0,
+            bottom: y + 112.0,
         };
         draw_round_fill(rt, app_card, 8.0, b_surface);
         draw_round_stroke(rt, app_card, 8.0, b_border, 1.0);
@@ -2864,6 +4010,21 @@ impl AppUi {
             app_card.top + 40.0,
             58.0,
             26.0,
+            "Black",
+            cfg.theme_mode == ThemeMode::PureBlack,
+            HitAction::SetTheme(ThemeMode::PureBlack),
+            b_hover,
+            b_border,
+            b_accent,
+            b_text,
+            b_sec,
+        );
+        let x2 = self.draw_pill_button(
+            rt,
+            x1 + 6.0,
+            app_card.top + 40.0,
+            58.0,
+            26.0,
             "Grey",
             cfg.theme_mode == ThemeMode::DarkGrey,
             HitAction::SetTheme(ThemeMode::DarkGrey),
@@ -2875,13 +4036,13 @@ impl AppUi {
         );
         let _ = self.draw_pill_button(
             rt,
-            x1 + 6.0,
+            x2 + 6.0,
             app_card.top + 40.0,
             58.0,
             26.0,
-            "Black",
-            cfg.theme_mode == ThemeMode::PureBlack,
-            HitAction::SetTheme(ThemeMode::PureBlack),
+            "Light",
+            cfg.theme_mode == ThemeMode::Light,
+            HitAction::SetTheme(ThemeMode::Light),
             b_hover,
             b_border,
             b_accent,
@@ -3030,11 +4191,36 @@ impl AppUi {
             );
         }
 
+        y = app_card.bottom + 12.0;
+
+        // Card 2: Area Preview (clearly separated from global Theme/Color)
+        let prev_card = D2D_RECT_F {
+            left: body.left,
+            top: y,
+            right: body.right,
+            bottom: y + 194.0,
+        };
+        draw_round_fill(rt, prev_card, 8.0, b_surface);
+        draw_round_stroke(rt, prev_card, 8.0, b_border, 1.0);
+
+        draw_text(
+            rt,
+            "Area Preview",
+            &self.fmt_heading,
+            D2D_RECT_F {
+                left: prev_card.left + 16.0,
+                top: prev_card.top + 10.0,
+                right: prev_card.right - 16.0,
+                bottom: prev_card.top + 30.0,
+            },
+            b_text,
+        );
+
         self.draw_setting_toggle_row(
             rt,
-            app_card.left + 16.0,
-            app_card.right - 16.0,
-            app_card.top + 112.0,
+            prev_card.left + 16.0,
+            prev_card.right - 16.0,
+            prev_card.top + 38.0,
             "Round numbers (2 decimals)",
             cfg.round_display_values,
             HitAction::ToggleRoundValues,
@@ -3045,10 +4231,10 @@ impl AppUi {
         );
         self.draw_setting_toggle_row(
             rt,
-            app_card.left + 16.0,
-            app_card.right - 16.0,
-            app_card.top + 142.0,
-            "Show dimensions",
+            prev_card.left + 16.0,
+            prev_card.right - 16.0,
+            prev_card.top + 68.0,
+            "Show area dimensions",
             cfg.show_area_dimensions,
             HitAction::ToggleAreaDimensions,
             b_sec,
@@ -3058,9 +4244,9 @@ impl AppUi {
         );
         self.draw_setting_toggle_row(
             rt,
-            app_card.left + 16.0,
-            app_card.right - 16.0,
-            app_card.top + 172.0,
+            prev_card.left + 16.0,
+            prev_card.right - 16.0,
+            prev_card.top + 98.0,
             "Show aspect ratio",
             cfg.show_aspect_ratio,
             HitAction::ToggleAspectRatio,
@@ -3071,10 +4257,10 @@ impl AppUi {
         );
         self.draw_setting_toggle_row(
             rt,
-            app_card.left + 16.0,
-            app_card.right - 16.0,
-            app_card.top + 202.0,
-            "osu! playfield overlay",
+            prev_card.left + 16.0,
+            prev_card.right - 16.0,
+            prev_card.top + 128.0,
+            "osu! playfield overlay (Display tab)",
             cfg.osu_playfield_monitor.is_some(),
             HitAction::ToggleOsuPlayfield,
             b_sec,
@@ -3082,15 +4268,36 @@ impl AppUi {
             b_accent,
             b_surface,
         );
+        self.draw_setting_toggle_row(
+            rt,
+            prev_card.left + 16.0,
+            prev_card.right - 16.0,
+            prev_card.top + 158.0,
+            "Hide non-main monitors (Display tab)",
+            cfg.hide_non_main_monitors,
+            HitAction::ToggleHideNonMainMonitors,
+            b_sec,
+            b_border,
+            b_accent,
+            b_surface,
+        );
 
-        y = app_card.bottom + 12.0;
+        y = prev_card.bottom + 12.0;
 
         // Card 2: Input
+        let sg = &cfg.spike_guard;
+        let dr = &cfg.drop_rescue;
+        let in_card_h = 160.0
+            + if cfg.enable_tip_click { 30.0 } else { 0.0 }
+            + 30.0
+            + if sg.enabled { 58.0 } else { 0.0 }
+            + 30.0
+            + if dr.enabled { 28.0 } else { 0.0 };
         let in_card = D2D_RECT_F {
             left: body.left,
             top: y,
             right: body.right,
-            bottom: y + 196.0,
+            bottom: y + in_card_h,
         };
         draw_round_fill(rt, in_card, 8.0, b_surface);
         draw_round_stroke(rt, in_card, 8.0, b_border, 1.0);
@@ -3122,108 +4329,337 @@ impl AppUi {
             b_surface,
         );
 
-        // Compact tip threshold slider right beside its label
-        let ty = in_card.top + 68.0;
-        draw_text(
-            rt,
-            "Tip threshold",
-            &self.fmt_body,
-            D2D_RECT_F {
-                left: in_card.left + 16.0,
-                top: ty,
-                right: in_card.left + 112.0,
-                bottom: ty + 24.0,
-            },
-            b_sec,
-        );
-        let track_x = in_card.left + 116.0;
-        let track_w = 190.0_f32.min((in_card.right - 84.0 - track_x).max(80.0));
-        let track_r = D2D_RECT_F {
-            left: track_x,
-            top: ty + 4.0,
-            right: track_x + track_w,
-            bottom: ty + 20.0,
-        };
-        let frac = ((cfg.tip_threshold - 0.01) / 0.49).clamp(0.0, 1.0);
-        draw_slider(rt, track_r, frac, b_border, b_accent);
-        self.hits.push(HitRect {
-            rect: track_r,
-            action: HitAction::StartTipSlider { track_x, track_w },
-        });
-        draw_text(
-            rt,
-            &format!("{:.0}%", cfg.tip_threshold * 100.0),
-            &self.fmt_small,
-            D2D_RECT_F {
-                left: track_x + track_w + 10.0,
-                top: ty,
-                right: track_x + track_w + 60.0,
-                bottom: ty + 24.0,
-            },
-            b_text,
-        );
+        let mut in_y = in_card.top + 68.0;
+        if cfg.enable_tip_click {
+            // Compact tip threshold slider right beside its label
+            draw_text(
+                rt,
+                "Tip threshold",
+                &self.fmt_body,
+                D2D_RECT_F {
+                    left: in_card.left + 16.0,
+                    top: in_y,
+                    right: in_card.left + 112.0,
+                    bottom: in_y + 24.0,
+                },
+                b_sec,
+            );
+            let track_x = in_card.left + 116.0;
+            let track_w = 190.0_f32.min((in_card.right - 84.0 - track_x).max(80.0));
+            let track_r = D2D_RECT_F {
+                left: track_x,
+                top: in_y + 4.0,
+                right: track_x + track_w,
+                bottom: in_y + 20.0,
+            };
+            let frac = ((cfg.tip_threshold - 0.01) / 0.49).clamp(0.0, 1.0);
+            draw_slider(rt, track_r, frac, b_border, b_accent);
+            self.hits.push(HitRect {
+                rect: track_r,
+                action: HitAction::StartTipSlider { track_x, track_w },
+            });
+            draw_text(
+                rt,
+                &format!("{:.0}%", cfg.tip_threshold * 100.0),
+                &self.fmt_small,
+                D2D_RECT_F {
+                    left: track_x + track_w + 10.0,
+                    top: in_y,
+                    right: track_x + track_w + 60.0,
+                    bottom: in_y + 24.0,
+                },
+                b_text,
+            );
+            in_y += 30.0;
+        }
 
         self.draw_setting_toggle_row(
             rt,
             in_card.left + 16.0,
             in_card.right - 16.0,
-            in_card.top + 98.0,
-            "Disable pen buttons",
-            cfg.disable_pen_buttons,
+            in_y,
+            "Pen buttons",
+            !cfg.disable_pen_buttons,
             HitAction::ToggleDisableButtons,
             b_sec,
             b_border,
             b_accent,
             b_surface,
         );
+        in_y += 30.0;
+
+        // Proximity Glitch Filter (hardware lift-off / teleport protection)
+        let sg_lbl = if sg.enabled {
+            format!(
+                "Proximity Glitch Filter  (+0.00 ms · {} blocked)",
+                self.state.spikes_blocked.load(Ordering::Relaxed)
+            )
+        } else {
+            "Proximity Glitch Filter".to_string()
+        };
         self.draw_setting_toggle_row(
             rt,
             in_card.left + 16.0,
             in_card.right - 16.0,
-            in_card.top + 128.0,
-            "Reach other monitors",
-            cfg.allow_other_monitors,
-            HitAction::ToggleAllowOtherMonitors,
+            in_y,
+            &sg_lbl,
+            sg.enabled,
+            HitAction::ToggleSpikeGuard,
             b_sec,
             b_border,
             b_accent,
             b_surface,
         );
+        in_y += 30.0;
+        if sg.enabled {
+            draw_text(
+                rt,
+                "Entry skip",
+                &self.fmt_small,
+                D2D_RECT_F {
+                    left: in_card.left + 32.0,
+                    top: in_y + 2.0,
+                    right: in_card.left + 112.0,
+                    bottom: in_y + 22.0,
+                },
+                b_hint,
+            );
+            let mut px = in_card.left + 116.0;
+            for n in 0u8..=4u8 {
+                let lbl = format!("{}", n);
+                px = self.draw_pill_button(
+                    rt,
+                    px,
+                    in_y,
+                    28.0,
+                    22.0,
+                    &lbl,
+                    sg.entry_skip == n,
+                    HitAction::SetSgEntrySkip(n),
+                    b_hover,
+                    b_border,
+                    b_accent,
+                    b_text,
+                    b_sec,
+                ) + 4.0;
+            }
+            draw_text(
+                rt,
+                &format!("+{} ms on pen land", sg.entry_skip),
+                &self.fmt_small,
+                D2D_RECT_F {
+                    left: px + 6.0,
+                    top: in_y + 2.0,
+                    right: in_card.right - 16.0,
+                    bottom: in_y + 22.0,
+                },
+                b_hint,
+            );
+            in_y += 28.0;
 
-        // Main monitor picker row (compact labels right next to "Main monitor")
-        let mm_y = in_card.top + 160.0;
+            draw_text(
+                rt,
+                "Max jump",
+                &self.fmt_small,
+                D2D_RECT_F {
+                    left: in_card.left + 32.0,
+                    top: in_y,
+                    right: in_card.left + 112.0,
+                    bottom: in_y + 22.0,
+                },
+                b_hint,
+            );
+            let tx = in_card.left + 116.0;
+            let tw = 190.0_f32.min((in_card.right - 170.0 - tx).max(80.0));
+            let tr = D2D_RECT_F {
+                left: tx,
+                top: in_y + 3.0,
+                right: tx + tw,
+                bottom: in_y + 19.0,
+            };
+            let f = ((sg.max_jump_mm - 10.0) / 110.0).clamp(0.0, 1.0);
+            draw_slider(rt, tr, f, b_border, b_accent);
+            self.hits.push(HitRect {
+                rect: tr,
+                action: HitAction::StartSgMaxJumpSlider {
+                    track_x: tx,
+                    track_w: tw,
+                },
+            });
+            draw_text(
+                rt,
+                &format!("{:.0} mm/ms (+0.00 ms)", sg.max_jump_mm),
+                &self.fmt_small,
+                D2D_RECT_F {
+                    left: tx + tw + 10.0,
+                    top: in_y,
+                    right: in_card.right - 16.0,
+                    bottom: in_y + 22.0,
+                },
+                b_hint,
+            );
+            in_y += 30.0;
+        }
+
+        // Packet Loss Compensation (bridges occasional late packets at +0.00 ms normal delay)
+        let dr_lbl = if dr.enabled {
+            format!(
+                "Packet Loss Compensation  (+0.00 ms · {} filled)",
+                self.state.gaps_filled.load(Ordering::Relaxed)
+            )
+        } else {
+            "Packet Loss Compensation".to_string()
+        };
+        self.draw_setting_toggle_row(
+            rt,
+            in_card.left + 16.0,
+            in_card.right - 16.0,
+            in_y,
+            &dr_lbl,
+            dr.enabled,
+            HitAction::ToggleDropRescue,
+            b_sec,
+            b_border,
+            b_accent,
+            b_surface,
+        );
+        in_y += 30.0;
+        if dr.enabled {
+            draw_text(
+                rt,
+                "Trigger gap",
+                &self.fmt_small,
+                D2D_RECT_F {
+                    left: in_card.left + 32.0,
+                    top: in_y,
+                    right: in_card.left + 112.0,
+                    bottom: in_y + 22.0,
+                },
+                b_hint,
+            );
+            let tx = in_card.left + 116.0;
+            let tw = 190.0_f32.min((in_card.right - 170.0 - tx).max(80.0));
+            let tr = D2D_RECT_F {
+                left: tx,
+                top: in_y + 3.0,
+                right: tx + tw,
+                bottom: in_y + 19.0,
+            };
+            let f = ((dr.trigger_ms - 1.2) / 2.8).clamp(0.0, 1.0);
+            draw_slider(rt, tr, f, b_border, b_accent);
+            self.hits.push(HitRect {
+                rect: tr,
+                action: HitAction::StartDrTriggerSlider {
+                    track_x: tx,
+                    track_w: tw,
+                },
+            });
+            draw_text(
+                rt,
+                &format!("{:.1} ms (+0.00 ms)", dr.trigger_ms),
+                &self.fmt_small,
+                D2D_RECT_F {
+                    left: tx + tw + 10.0,
+                    top: in_y,
+                    right: in_card.right - 16.0,
+                    bottom: in_y + 22.0,
+                },
+                b_hint,
+            );
+            in_y += 28.0;
+        }
+
+        // Main monitor compact clickable physical layout map
+        let mm_y = in_y + 2.0;
         draw_text(
             rt,
             "Main monitor",
             &self.fmt_body,
             D2D_RECT_F {
                 left: in_card.left + 16.0,
-                top: mm_y,
+                top: mm_y + 10.0,
                 right: in_card.left + 112.0,
-                bottom: mm_y + 26.0,
+                bottom: mm_y + 36.0,
             },
             b_sec,
         );
         let mons = self.state.monitors.read().clone();
-        let mut mx = in_card.left + 116.0;
-        for m in &mons {
-            let lbl = format!("Display {}", m.index + 1);
-            let mw = 74.0;
-            mx = self.draw_pill_button(
-                rt,
-                mx,
-                mm_y,
-                mw,
-                26.0,
-                &lbl,
-                cfg.monitor_index == m.index as i32,
-                HitAction::SetMainMonitor(m.index as i32),
-                b_hover,
-                b_border,
-                b_accent,
-                b_text,
-                b_sec,
-            ) + 6.0;
+        let map_x = in_card.left + 116.0;
+        let map_w = 190.0f32;
+        let map_h = 48.0f32;
+        if !mons.is_empty() {
+            let min_l = mons.iter().map(|m| m.left).min().unwrap_or(0);
+            let min_t = mons.iter().map(|m| m.top).min().unwrap_or(0);
+            let max_r = mons.iter().map(|m| m.left + m.width).max().unwrap_or(1);
+            let max_b = mons.iter().map(|m| m.top + m.height).max().unwrap_or(1);
+            let span_w = (max_r - min_l).max(1) as f32;
+            let span_h = (max_b - min_t).max(1) as f32;
+            let sc = (map_w / span_w).min(map_h / span_h);
+            let ox = map_x + (map_w - span_w * sc) * 0.5;
+            let oy = mm_y + (map_h - span_h * sc) * 0.5;
+
+            let mut preview_mon = mons
+                .iter()
+                .find(|m| cfg.monitor_index == m.index as i32)
+                .or_else(|| mons.iter().find(|m| m.is_primary))
+                .or_else(|| mons.first());
+
+            for m in &mons {
+                let r = D2D_RECT_F {
+                    left: ox + (m.left - min_l) as f32 * sc + 1.0,
+                    top: oy + (m.top - min_t) as f32 * sc + 1.0,
+                    right: ox + (m.left - min_l + m.width) as f32 * sc - 1.0,
+                    bottom: oy + (m.top - min_t + m.height) as f32 * sc - 1.0,
+                };
+                let is_sel = cfg.monitor_index == m.index as i32;
+                let hov = pt_in_rect(self.mouse_x, self.mouse_y, r);
+                if hov {
+                    preview_mon = Some(m);
+                }
+                unsafe {
+                    if is_sel || hov {
+                        rt.FillRectangle(&r, b_hover);
+                    }
+                    rt.DrawRectangle(
+                        &r,
+                        if is_sel { b_accent } else { b_border },
+                        if is_sel { 1.5 } else { 1.0 },
+                        None,
+                    );
+                }
+                draw_text(
+                    rt,
+                    &format!("{}", m.index + 1),
+                    &self.fmt_small_center,
+                    r,
+                    if is_sel || hov { b_text } else { b_sec },
+                );
+                self.hits.push(HitRect {
+                    rect: r,
+                    action: HitAction::SetMainMonitor(m.index as i32),
+                });
+            }
+
+            if let Some(pm) = preview_mon {
+                draw_text(
+                    rt,
+                    &format!(
+                        "Display {} · {}×{} · {}Hz",
+                        pm.index + 1,
+                        pm.width,
+                        pm.height,
+                        pm.refresh_hz
+                    ),
+                    &self.fmt_small,
+                    D2D_RECT_F {
+                        left: map_x + map_w + 12.0,
+                        top: mm_y + 14.0,
+                        right: in_card.right - 16.0,
+                        bottom: mm_y + 34.0,
+                    },
+                    b_hint,
+                );
+            }
         }
 
         y = in_card.bottom + 12.0;
@@ -3233,7 +4669,7 @@ impl AppUi {
             left: body.left,
             top: y,
             right: body.right,
-            bottom: y + 136.0,
+            bottom: y + 166.0,
         };
         draw_round_fill(rt, sys_card, 8.0, b_surface);
         draw_round_stroke(rt, sys_card, 8.0, b_border, 1.0);
@@ -3277,13 +4713,66 @@ impl AppUi {
             b_accent,
             b_surface,
         );
+        self.draw_setting_toggle_row(
+            rt,
+            sys_card.left + 16.0,
+            sys_card.right - 16.0,
+            sys_card.top + 98.0,
+            "Auto-check updates",
+            cfg.auto_check_updates,
+            HitAction::ToggleAutoCheckUpdates,
+            b_sec,
+            b_border,
+            b_accent,
+            b_surface,
+        );
 
-        // Import OTD + Reset defaults buttons in System card
+        // Compact single action row: Import OTD + Check for updates + Reset Defaults + version note
+        let upd_state = self.update_status.lock().clone();
+        let (upd_btn_lbl, upd_btn_active, upd_action, upd_note) = match &upd_state {
+            UpdateStatus::Idle => (
+                "Check updates".to_string(),
+                false,
+                HitAction::CheckForUpdates,
+                format!("v{}", CURRENT_VERSION),
+            ),
+            UpdateStatus::Checking => (
+                "Checking...".to_string(),
+                false,
+                HitAction::CheckForUpdates,
+                format!("v{}", CURRENT_VERSION),
+            ),
+            UpdateStatus::UpToDate => (
+                "Check updates".to_string(),
+                false,
+                HitAction::CheckForUpdates,
+                format!("v{} · Up to date", CURRENT_VERSION),
+            ),
+            UpdateStatus::Available(info) => (
+                format!("Install v{}", info.version),
+                true,
+                HitAction::InstallUpdate,
+                format!("v{} -> v{}", CURRENT_VERSION, info.version),
+            ),
+            UpdateStatus::Downloading => (
+                "Downloading...".to_string(),
+                true,
+                HitAction::CheckForUpdates,
+                "Restarting when ready".to_string(),
+            ),
+            UpdateStatus::Error(e) => (
+                "Check updates".to_string(),
+                false,
+                HitAction::CheckForUpdates,
+                e.clone(),
+            ),
+        };
+        let row_y = sys_card.top + 130.0;
         let imp_end = self.draw_pill_button(
             rt,
             sys_card.left + 16.0,
-            sys_card.top + 100.0,
-            116.0,
+            row_y,
+            96.0,
             26.0,
             "Import OTD",
             false,
@@ -3294,12 +4783,26 @@ impl AppUi {
             b_text,
             b_sec,
         );
-
+        let upd_end = self.draw_pill_button(
+            rt,
+            imp_end + 8.0,
+            row_y,
+            110.0,
+            26.0,
+            &upd_btn_lbl,
+            upd_btn_active,
+            upd_action,
+            b_hover,
+            b_border,
+            b_accent,
+            b_text,
+            b_sec,
+        );
         let reset_r = D2D_RECT_F {
-            left: imp_end + 8.0,
-            top: sys_card.top + 100.0,
-            right: imp_end + 116.0,
-            bottom: sys_card.top + 126.0,
+            left: upd_end + 8.0,
+            top: row_y,
+            right: upd_end + 114.0,
+            bottom: row_y + 26.0,
         };
         if pt_in_rect(self.mouse_x, self.mouse_y, reset_r) {
             draw_round_fill(rt, reset_r, 6.0, b_hover);
@@ -3310,10 +4813,142 @@ impl AppUi {
             rect: reset_r,
             action: HitAction::ResetDefaults,
         });
+        draw_text(
+            rt,
+            &upd_note,
+            &self.fmt_small,
+            D2D_RECT_F {
+                left: reset_r.right + 10.0,
+                top: row_y + 2.0,
+                right: sys_card.right - 16.0,
+                bottom: row_y + 24.0,
+            },
+            b_hint,
+        );
 
-        y = sys_card.bottom + 12.0;
+        unsafe {
+            rt.PopAxisAlignedClip();
+        }
+    }
 
-        // Card 4: 1000Hz Stability + High-Res 48x30 Surface Quality Map + In-Game Drop Alert
+    #[allow(clippy::too_many_arguments)]
+    fn render_diagnostics_tab(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        body: D2D_RECT_F,
+        b_surface: &ID2D1SolidColorBrush,
+        b_hover: &ID2D1SolidColorBrush,
+        b_border: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+        b_sec: &ID2D1SolidColorBrush,
+        b_hint: &ID2D1SolidColorBrush,
+        b_accent: &ID2D1SolidColorBrush,
+        b_err: &ID2D1SolidColorBrush,
+    ) {
+        let cfg = self.state.config.read().clone();
+        if !self.latency_report.scanned {
+            self.latency_report = diagnostics::run_latency_scan();
+        }
+
+        unsafe {
+            rt.PushAxisAlignedClip(
+                &body,
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+
+        let mut y = body.top - self.diag_scroll_y;
+
+        // Card 1: System Latency Check
+        let items = self.latency_report.items.clone();
+        let lat_h = 46.0 + items.len() as f32 * 26.0 + 8.0;
+        let lat_card = D2D_RECT_F {
+            left: body.left,
+            top: y,
+            right: body.right,
+            bottom: y + lat_h,
+        };
+        draw_round_fill(rt, lat_card, 8.0, b_surface);
+        draw_round_stroke(rt, lat_card, 8.0, b_border, 1.0);
+
+        draw_text(
+            rt,
+            "System Latency Check",
+            &self.fmt_heading,
+            D2D_RECT_F {
+                left: lat_card.left + 16.0,
+                top: lat_card.top + 11.0,
+                right: lat_card.left + 200.0,
+                bottom: lat_card.top + 37.0,
+            },
+            b_text,
+        );
+        let _ = self.draw_pill_button(
+            rt,
+            lat_card.left + 196.0,
+            lat_card.top + 11.0,
+            66.0,
+            24.0,
+            "Rescan",
+            false,
+            HitAction::RunLatencyScan,
+            b_hover,
+            b_border,
+            b_accent,
+            b_text,
+            b_sec,
+        );
+
+        let ok_col = D2D1_COLOR_F { r: 0.25, g: 0.82, b: 0.60, a: 0.95 };
+        let warn_col = D2D1_COLOR_F { r: 0.95, g: 0.62, b: 0.18, a: 0.95 };
+        let mut ly = lat_card.top + 44.0;
+        for item in &items {
+            let dot = D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: lat_card.left + 22.0,
+                    y: ly + 9.0,
+                },
+                radiusX: 3.5,
+                radiusY: 3.5,
+            };
+            unsafe {
+                if let Ok(br) = rt.CreateSolidColorBrush(
+                    if item.ok { &ok_col } else { &warn_col },
+                    None,
+                ) {
+                    rt.FillEllipse(&dot, &br);
+                }
+            }
+            draw_text(
+                rt,
+                &item.label,
+                &self.fmt_small,
+                D2D_RECT_F {
+                    left: lat_card.left + 34.0,
+                    top: ly,
+                    right: lat_card.left + 210.0,
+                    bottom: ly + 20.0,
+                },
+                b_text,
+            );
+            draw_text(
+                rt,
+                &item.detail,
+                &self.fmt_small,
+                D2D_RECT_F {
+                    left: lat_card.left + 214.0,
+                    top: ly,
+                    right: lat_card.right - 16.0,
+                    bottom: ly + 20.0,
+                },
+                if item.ok { b_hint } else { b_sec },
+            );
+            ly += 26.0;
+        }
+
+        y = lat_card.bottom + 12.0;
+
+        // Card 2: 1000Hz Polling & Surface Map (saved map is NEVER overwritten unless explicitly clicked)
         let diag_on = self.state.diag_active.load(Ordering::Relaxed);
         let has_sz = cfg.safe_zone.has_margins();
         let has_saved_map = cfg.safe_zone.saved_quality_grid.len() == STABILITY_GRID_W * STABILITY_GRID_H;
@@ -3336,7 +4971,7 @@ impl AppUi {
 
         draw_text(
             rt,
-            "1000Hz Stability",
+            "Polling Stability",
             &self.fmt_heading,
             D2D_RECT_F {
                 left: diag_card.left + 16.0,
@@ -3346,7 +4981,7 @@ impl AppUi {
             },
             b_text,
         );
-        let btn_x2 = self.draw_pill_button(
+        let mut bx = self.draw_pill_button(
             rt,
             diag_card.left + 160.0,
             diag_card.top + 11.0,
@@ -3362,9 +4997,9 @@ impl AppUi {
             b_sec,
         );
         if diag_on {
-            let btn_x3 = self.draw_pill_button(
+            bx = self.draw_pill_button(
                 rt,
-                btn_x2 + 6.0,
+                bx + 6.0,
                 diag_card.top + 11.0,
                 54.0,
                 26.0,
@@ -3377,13 +5012,19 @@ impl AppUi {
                 b_text,
                 b_sec,
             );
-            let _ = self.draw_pill_button(
+            let save_lbl = if has_saved_map {
+                "Overwrite Saved Map"
+            } else {
+                "Save Map & Zone"
+            };
+            let save_w = if has_saved_map { 142.0 } else { 122.0 };
+            bx = self.draw_pill_button(
                 rt,
-                btn_x3 + 6.0,
+                bx + 6.0,
                 diag_card.top + 11.0,
-                122.0,
+                save_w,
                 26.0,
-                "Save Map & Zone",
+                save_lbl,
                 false,
                 HitAction::ApplySafeZone,
                 b_hover,
@@ -3392,6 +5033,23 @@ impl AppUi {
                 b_text,
                 b_sec,
             );
+        }
+        if has_saved_map {
+            let clr_r = D2D_RECT_F {
+                left: bx + 6.0,
+                top: diag_card.top + 11.0,
+                right: bx + 86.0,
+                bottom: diag_card.top + 37.0,
+            };
+            if pt_in_rect(self.mouse_x, self.mouse_y, clr_r) {
+                draw_round_fill(rt, clr_r, 6.0, b_hover);
+            }
+            draw_round_stroke(rt, clr_r, 6.0, b_err, 1.0);
+            draw_text(rt, "Clear Map", &self.fmt_small_center, clr_r, b_err);
+            self.hits.push(HitRect {
+                rect: clr_r,
+                action: HitAction::ClearSavedMap,
+            });
         }
 
         let mut dy = diag_card.top + 44.0;
@@ -3430,11 +5088,13 @@ impl AppUi {
             draw_round_stroke(rt, g_r, 4.0, b_border, 1.0);
             let gw = g_r.right - g_r.left;
             let gh = g_r.bottom - g_r.top;
-            let y_1ms = g_r.bottom - (1.0 / 2.5) * gh;
+            let base_ms = snap.baseline_ms.max(0.5);
+            let y_max = base_ms * 2.5;
+            let y_ref = g_r.bottom - (base_ms / y_max) * gh;
             unsafe {
                 rt.DrawLine(
-                    D2D_POINT_2F { x: g_r.left, y: y_1ms },
-                    D2D_POINT_2F { x: g_r.right, y: y_1ms },
+                    D2D_POINT_2F { x: g_r.left, y: y_ref },
+                    D2D_POINT_2F { x: g_r.right, y: y_ref },
                     b_border,
                     0.8,
                     None,
@@ -3444,8 +5104,8 @@ impl AppUi {
                     for i in 0..snap.intervals_ms.len() - 1 {
                         let x0 = g_r.left + (i as f32 / n) * gw;
                         let x1 = g_r.left + ((i + 1) as f32 / n) * gw;
-                        let y0 = g_r.bottom - (snap.intervals_ms[i].clamp(0.0, 2.5) / 2.5) * gh;
-                        let y1 = g_r.bottom - (snap.intervals_ms[i + 1].clamp(0.0, 2.5) / 2.5) * gh;
+                        let y0 = g_r.bottom - (snap.intervals_ms[i].clamp(0.0, y_max) / y_max) * gh;
+                        let y1 = g_r.bottom - (snap.intervals_ms[i + 1].clamp(0.0, y_max) / y_max) * gh;
                         rt.DrawLine(
                             D2D_POINT_2F { x: x0, y: y0 },
                             D2D_POINT_2F { x: x1, y: y1 },
@@ -3569,7 +5229,7 @@ impl AppUi {
                     b_text,
                 );
                 let legend = [
-                    ("Optimal (1000Hz)", D2D1_COLOR_F { r: 0.25, g: 0.82, b: 0.60, a: 0.85 }),
+                    ("Optimal (0% drops)", D2D1_COLOR_F { r: 0.25, g: 0.82, b: 0.60, a: 0.85 }),
                     ("Good (<1% drops)", D2D1_COLOR_F { r: 0.58, g: 0.84, b: 0.34, a: 0.85 }),
                     ("Fair (1-3% drops)", D2D1_COLOR_F { r: 0.94, g: 0.72, b: 0.16, a: 0.85 }),
                     ("Poor (3-8% drops)", D2D1_COLOR_F { r: 0.95, g: 0.48, b: 0.18, a: 0.85 }),
@@ -3613,13 +5273,13 @@ impl AppUi {
             dy += map_h + 12.0;
         }
 
-        // In-game drop alert toggle
+        // Active-area input error logger toggle
         self.draw_setting_toggle_row(
             rt,
             diag_card.left + 16.0,
             diag_card.right - 16.0,
             dy,
-            "Alert on drops in active area",
+            "Log input errors",
             cfg.safe_zone.area_drop_alert,
             HitAction::ToggleAreaDropAlert,
             b_sec,
@@ -3629,7 +5289,7 @@ impl AppUi {
         );
         draw_text(
             rt,
-            "~0.00002 ms overhead, background notification only",
+            "~0.00002 ms overhead",
             &self.fmt_small,
             D2D_RECT_F {
                 left: diag_card.left + 58.0,
@@ -3639,6 +5299,259 @@ impl AppUi {
             },
             b_hint,
         );
+
+        y = diag_card.bottom + 12.0;
+
+        // Card 3: Active Area Drop Log (grouped by Critical / Warning / Info)
+        let dlog = self.state.drop_log.lock().clone();
+        let crit: Vec<_> = dlog.spots.iter().filter(|s| s.severity() == DropSeverity::Critical).collect();
+        let warn: Vec<_> = dlog.spots.iter().filter(|s| s.severity() == DropSeverity::Warning).collect();
+        let info: Vec<_> = dlog.spots.iter().filter(|s| s.severity() == DropSeverity::Info).collect();
+        let mut log_rows_h = 0.0f32;
+        if dlog.spots.is_empty() {
+            log_rows_h = 26.0;
+        } else {
+            if !crit.is_empty() {
+                log_rows_h += 22.0 + crit.len().min(6) as f32 * 22.0 + 4.0;
+            }
+            if !warn.is_empty() {
+                log_rows_h += 22.0 + warn.len().min(6) as f32 * 22.0 + 4.0;
+            }
+            if !info.is_empty() {
+                log_rows_h += 22.0 + info.len().min(6) as f32 * 22.0 + 4.0;
+            }
+        }
+        let log_card = D2D_RECT_F {
+            left: body.left,
+            top: y,
+            right: body.right,
+            bottom: y + 48.0 + log_rows_h + 8.0,
+        };
+        draw_round_fill(rt, log_card, 8.0, b_surface);
+        draw_round_stroke(rt, log_card, 8.0, b_border, 1.0);
+
+        let log_title = if dlog.total_drops > 0 {
+            format!("Input Error Log ({})", dlog.total_drops)
+        } else {
+            "Input Error Log".to_string()
+        };
+        draw_text(
+            rt,
+            &log_title,
+            &self.fmt_heading,
+            D2D_RECT_F {
+                left: log_card.left + 16.0,
+                top: log_card.top + 11.0,
+                right: log_card.left + 210.0,
+                bottom: log_card.top + 37.0,
+            },
+            b_text,
+        );
+        if !dlog.spots.is_empty() {
+            let _ = self.draw_pill_button(
+                rt,
+                log_card.right - 92.0,
+                log_card.top + 11.0,
+                76.0,
+                24.0,
+                "Clear Log",
+                false,
+                HitAction::ClearDropLog,
+                b_hover,
+                b_border,
+                b_accent,
+                b_text,
+                b_sec,
+            );
+        }
+
+        let mut ry = log_card.top + 44.0;
+        if dlog.spots.is_empty() {
+            let empty_txt = if cfg.safe_zone.area_drop_alert {
+                "No input errors logged"
+            } else {
+                "Enable 'Log input errors' above to record errors"
+            };
+            draw_text(
+                rt,
+                empty_txt,
+                &self.fmt_small,
+                D2D_RECT_F {
+                    left: log_card.left + 16.0,
+                    top: ry,
+                    right: log_card.right - 16.0,
+                    bottom: ry + 20.0,
+                },
+                b_hint,
+            );
+        } else {
+            let crit_col = D2D1_COLOR_F { r: 0.90, g: 0.28, b: 0.30, a: 0.95 };
+            let warn_col = D2D1_COLOR_F { r: 0.95, g: 0.65, b: 0.18, a: 0.95 };
+            let info_col = D2D1_COLOR_F { r: 0.56, g: 0.56, b: 0.60, a: 0.90 };
+            let groups: [(&str, D2D1_COLOR_F, &[&crate::pipeline::DropSpotEntry]); 3] = [
+                ("Critical (consistent bad spot)", crit_col, &crit),
+                ("Warning", warn_col, &warn),
+                ("Info (isolated)", info_col, &info),
+            ];
+            for (g_lbl, g_col, list) in groups {
+                if list.is_empty() {
+                    continue;
+                }
+                draw_text(
+                    rt,
+                    g_lbl,
+                    &self.fmt_small,
+                    D2D_RECT_F {
+                        left: log_card.left + 16.0,
+                        top: ry,
+                        right: log_card.right - 16.0,
+                        bottom: ry + 18.0,
+                    },
+                    b_sec,
+                );
+                ry += 20.0;
+                for s in list.iter().take(6) {
+                    let dot = D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: log_card.left + 22.0,
+                            y: ry + 9.0,
+                        },
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    };
+                    unsafe {
+                        if let Ok(br) = rt.CreateSolidColorBrush(&g_col, None) {
+                            rt.FillEllipse(&dot, &br);
+                        }
+                    }
+                    let line = if s.count >= 4 {
+                        format!(
+                            "Spot ({:.0}, {:.0} mm)  ·  {} drops  ·  max {:.1} ms (normal {:.1} ms)",
+                            s.x_mm, s.y_mm, s.count, s.max_dt_ms, s.baseline_ms
+                        )
+                    } else if s.count > 1 {
+                        format!(
+                            "Spot ({:.0}, {:.0} mm)  ·  {} drops  ·  max {:.1} ms",
+                            s.x_mm, s.y_mm, s.count, s.max_dt_ms
+                        )
+                    } else {
+                        format!(
+                            "Isolated drop at ({:.0}, {:.0} mm)  ·  {:.1} ms",
+                            s.x_mm, s.y_mm, s.max_dt_ms
+                        )
+                    };
+                    draw_text(
+                        rt,
+                        &line,
+                        &self.fmt_small,
+                        D2D_RECT_F {
+                            left: log_card.left + 34.0,
+                            top: ry,
+                            right: log_card.right - 16.0,
+                            bottom: ry + 20.0,
+                        },
+                        b_text,
+                    );
+                    ry += 22.0;
+                }
+                ry += 4.0;
+            }
+        }
+
+        y = log_card.bottom + 12.0;
+
+        // Card 4: Lifecycle Event Log (0 ns HID cost; handy for GitHub issue reports)
+        let evs: Vec<String> = self.state.event_log.lock().iter().cloned().collect();
+        let show_evs: Vec<&String> = evs.iter().rev().take(10).collect();
+        let ev_rows_h = if show_evs.is_empty() {
+            22.0
+        } else {
+            show_evs.len() as f32 * 18.0 + 4.0
+        };
+        let ev_card = D2D_RECT_F {
+            left: body.left,
+            top: y,
+            right: body.right,
+            bottom: y + 48.0 + ev_rows_h + 8.0,
+        };
+        draw_round_fill(rt, ev_card, 8.0, b_surface);
+        draw_round_stroke(rt, ev_card, 8.0, b_border, 1.0);
+
+        draw_text(
+            rt,
+            "Event Log",
+            &self.fmt_heading,
+            D2D_RECT_F {
+                left: ev_card.left + 16.0,
+                top: ev_card.top + 11.0,
+                right: ev_card.left + 180.0,
+                bottom: ev_card.top + 37.0,
+            },
+            b_text,
+        );
+        if !evs.is_empty() {
+            let _ = self.draw_pill_button(
+                rt,
+                ev_card.right - 158.0,
+                ev_card.top + 11.0,
+                76.0,
+                24.0,
+                "Copy Log",
+                false,
+                HitAction::CopyEventLog,
+                b_hover,
+                b_border,
+                b_accent,
+                b_text,
+                b_sec,
+            );
+            let _ = self.draw_pill_button(
+                rt,
+                ev_card.right - 76.0,
+                ev_card.top + 11.0,
+                60.0,
+                24.0,
+                "Clear",
+                false,
+                HitAction::ClearEventLog,
+                b_hover,
+                b_border,
+                b_accent,
+                b_text,
+                b_sec,
+            );
+        }
+        let mut ey = ev_card.top + 44.0;
+        if show_evs.is_empty() {
+            draw_text(
+                rt,
+                "No events logged",
+                &self.fmt_small,
+                D2D_RECT_F {
+                    left: ev_card.left + 16.0,
+                    top: ey,
+                    right: ev_card.right - 16.0,
+                    bottom: ey + 18.0,
+                },
+                b_hint,
+            );
+        } else {
+            for line in show_evs {
+                draw_text(
+                    rt,
+                    line,
+                    &self.fmt_small,
+                    D2D_RECT_F {
+                        left: ev_card.left + 16.0,
+                        top: ey,
+                        right: ev_card.right - 16.0,
+                        bottom: ey + 18.0,
+                    },
+                    b_sec,
+                );
+                ey += 18.0;
+            }
+        }
 
         unsafe {
             rt.PopAxisAlignedClip();
@@ -3715,16 +5628,35 @@ impl AppUi {
             right: x + w,
             bottom: y + h,
         };
-        let hovered = pt_in_rect(self.mouse_x, self.mouse_y, r);
+        let hovered = matches!(self.active_slider, ActiveSlider::None)
+            && self.drag_mode == AreaDragMode::None
+            && pt_in_rect(self.mouse_x, self.mouse_y, r);
+        let pressed = hovered && self.mouse_down;
+        let draw_r = if pressed {
+            D2D_RECT_F {
+                left: r.left,
+                top: r.top + 0.5,
+                right: r.right,
+                bottom: r.bottom + 0.5,
+            }
+        } else {
+            r
+        };
         if hovered || active {
-            draw_round_fill(rt, r, 6.0, b_hover);
+            draw_round_fill(rt, draw_r, 6.0, b_hover);
         }
-        draw_round_stroke(rt, r, 6.0, if active { b_accent } else { b_border }, 1.0);
+        draw_round_stroke(
+            rt,
+            draw_r,
+            6.0,
+            if active || pressed { b_accent } else { b_border },
+            1.0,
+        );
         draw_text(
             rt,
             label,
             &self.fmt_body_center,
-            r,
+            draw_r,
             if active || hovered { b_text } else { b_sec },
         );
         self.hits.push(HitRect { rect: r, action });
@@ -3734,6 +5666,7 @@ impl AppUi {
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
         self.mouse_x = x;
         self.mouse_y = y;
+        self.mouse_down = true;
 
         // Commit/clear any open text input when clicking elsewhere
         let had_focus = self.editing_field.is_some()
@@ -3824,8 +5757,8 @@ impl AppUi {
     fn hit_test_canvas(&self, x: f32, y: f32, g: CanvasGeom) -> Option<AreaDragMode> {
         let cfg = self.state.config.read();
         if self.area_view == AreaView::Display {
-            let cx = g.tablet_rect.left + cfg.display_area.x * g.scale;
-            let cy = g.tablet_rect.top + cfg.display_area.y * g.scale;
+            let cx = g.tablet_rect.left + (cfg.display_area.x - g.origin_x) * g.scale;
+            let cy = g.tablet_rect.top + (cfg.display_area.y - g.origin_y) * g.scale;
             let hw = cfg.display_area.width * g.scale * 0.5;
             let hh = cfg.display_area.height * g.scale * 0.5;
             if (x - cx).abs() <= hw && (y - cy).abs() <= hh {
@@ -3921,6 +5854,133 @@ impl AppUi {
                 self.render();
                 return;
             }
+            ActiveSlider::RfSlider {
+                kind,
+                track_x,
+                track_w,
+            } => {
+                let frac = ((x - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+                let mut cfg = self.state.config.write();
+                match kind {
+                    0 => cfg.radial_follow.inner_radius_mm = ((frac * 5.0) * 20.0).round() / 20.0,
+                    1 => cfg.radial_follow.outer_radius_mm = ((0.5 + frac * 14.5) * 10.0).round() / 10.0,
+                    _ => cfg.radial_follow.smoothing = ((0.05 + frac * 0.95) * 100.0).round() / 100.0,
+                }
+                drop(cfg);
+                self.state.update_snapshot();
+                self.render();
+                return;
+            }
+            ActiveSlider::SgMaxJump { track_x, track_w } => {
+                let frac = ((x - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+                self.state.config.write().spike_guard.max_jump_mm = (10.0 + frac * 110.0).round();
+                self.state.update_snapshot();
+                self.render();
+                return;
+            }
+            ActiveSlider::DrTrigger { track_x, track_w } => {
+                let frac = ((x - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+                self.state.config.write().drop_rescue.trigger_ms =
+                    ((1.2 + frac * 2.8) * 10.0).round() / 10.0;
+                self.state.update_snapshot();
+                self.render();
+                return;
+            }
+            ActiveSlider::OverlaySlider { kind, track_x, track_w } => {
+                let frac = ((x - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+                {
+                    let mut cfg = self.state.config.write();
+                    match kind {
+                        0 => cfg.overlay.trail_length_ms = ((frac * 2000.0 / 50.0).round() * 50.0) as u32,
+                        1 => cfg.overlay.trail_width = ((1.0 + frac * 11.0) * 2.0).round() / 2.0,
+                        2 => cfg.overlay.border_width = ((frac * 8.0) * 2.0).round() / 2.0,
+                        3 => cfg.overlay.bg_opacity = (frac * 255.0).round() as u8,
+                        _ => cfg.overlay.border_opacity = (frac * 255.0).round() as u8,
+                    }
+                }
+                self.state.update_snapshot();
+                self.render();
+                return;
+            }
+            ActiveSlider::NumericScrub {
+                field,
+                start_x,
+                start_val,
+                dragged,
+            } => {
+                let dx = x - start_x;
+                if !dragged && dx.abs() < 4.0 {
+                    return;
+                }
+                if !dragged {
+                    self.editing_field = None;
+                    self.push_undo();
+                    self.active_slider = ActiveSlider::NumericScrub {
+                        field,
+                        start_x,
+                        start_val,
+                        dragged: true,
+                    };
+                }
+                let steps = (dx / 10.0).trunc();
+                let step_size = if self.area_view == AreaView::Tablet {
+                    1.0
+                } else {
+                    10.0
+                };
+                let target = start_val + steps * step_size;
+                if self.area_view == AreaView::Tablet {
+                    let (tw, th) = self.tablet_dims_mm();
+                    let aspect = self.target_monitor_aspect();
+                    let mut cfg = self.state.config.write();
+                    match field {
+                        NumericField::Width => {
+                            cfg.tablet_area.width = target.clamp(5.0, tw);
+                            if cfg.lock_aspect_ratio {
+                                cfg.tablet_area.height =
+                                    (cfg.tablet_area.width / aspect).clamp(5.0, th);
+                            }
+                        }
+                        NumericField::Height => {
+                            cfg.tablet_area.height = target.clamp(5.0, th);
+                            if cfg.lock_aspect_ratio {
+                                cfg.tablet_area.width =
+                                    (cfg.tablet_area.height * aspect).clamp(5.0, tw);
+                            }
+                        }
+                        NumericField::PosX => {
+                            cfg.tablet_area.x = target.clamp(0.0, tw);
+                        }
+                        NumericField::PosY => {
+                            cfg.tablet_area.y = target.clamp(0.0, th);
+                        }
+                        NumericField::Rotation => {
+                            cfg.tablet_area.rotation = target.clamp(-180.0, 180.0);
+                        }
+                    }
+                } else {
+                    let vd = crate::input::get_virtual_desktop();
+                    let mut cfg = self.state.config.write();
+                    match field {
+                        NumericField::Width => {
+                            cfg.display_area.width = target.clamp(50.0, vd.width as f32);
+                        }
+                        NumericField::Height => {
+                            cfg.display_area.height = target.clamp(50.0, vd.height as f32);
+                        }
+                        NumericField::PosX => {
+                            cfg.display_area.x = target.clamp(0.0, vd.width as f32);
+                        }
+                        NumericField::PosY => {
+                            cfg.display_area.y = target.clamp(0.0, vd.height as f32);
+                        }
+                        NumericField::Rotation => {}
+                    }
+                }
+                self.state.update_snapshot();
+                self.render();
+                return;
+            }
             ActiveSlider::PluginProp {
                 type_name,
                 prop_name,
@@ -3974,26 +6034,58 @@ impl AppUi {
                     let mut nx = (self.drag_orig_x + dx_u * flip_sign).clamp(min_x, max_x);
                     let mut ny = (self.drag_orig_y + dy_u * flip_sign).clamp(min_y, max_y);
 
-                    // Magnetic center alignment guides (snap within 2.2 mm)
                     let center_x = g.tablet_w_mm * 0.5;
                     let center_y = g.tablet_h_mm * 0.5;
-                    if (nx - center_x).abs() < 2.2 {
-                        nx = center_x;
-                        self.snap_guide_x = Some(g.tablet_rect.left + center_x * g.scale);
-                    }
-                    if (ny - center_y).abs() < 2.2 {
-                        ny = center_y;
-                        self.snap_guide_y = Some(g.tablet_rect.top + center_y * g.scale);
+                    if cfg.grid_snap {
+                        let (step_x, step_y) = tablet_grid_steps_mm(
+                            g.tablet_w_mm,
+                            cfg.tablet_area.width,
+                            cfg.tablet_area.height,
+                        );
+                        let k_min_x = ((min_x - center_x) / step_x).ceil();
+                        let k_max_x = ((max_x - center_x) / step_x).floor();
+                        nx = if k_min_x <= k_max_x {
+                            let k = ((nx - center_x) / step_x).round().clamp(k_min_x, k_max_x);
+                            center_x + k * step_x
+                        } else {
+                            nx.clamp(min_x, max_x)
+                        };
+                        let k_min_y = ((min_y - center_y) / step_y).ceil();
+                        let k_max_y = ((max_y - center_y) / step_y).floor();
+                        ny = if k_min_y <= k_max_y {
+                            let k = ((ny - center_y) / step_y).round().clamp(k_min_y, k_max_y);
+                            center_y + k * step_y
+                        } else {
+                            ny.clamp(min_y, max_y)
+                        };
+                        if (nx - center_x).abs() < 0.01 {
+                            self.snap_guide_x = Some(g.tablet_rect.left + center_x * g.scale);
+                        }
+                        if (ny - center_y).abs() < 0.01 {
+                            self.snap_guide_y = Some(g.tablet_rect.top + center_y * g.scale);
+                        }
+                    } else {
+                        // Magnetic center alignment guides (snap within 2.2 mm)
+                        if (nx - center_x).abs() < 2.2 {
+                            nx = center_x;
+                            self.snap_guide_x = Some(g.tablet_rect.left + center_x * g.scale);
+                        }
+                        if (ny - center_y).abs() < 2.2 {
+                            ny = center_y;
+                            self.snap_guide_y = Some(g.tablet_rect.top + center_y * g.scale);
+                        }
                     }
                     cfg.tablet_area.x = nx;
                     cfg.tablet_area.y = ny;
                 } else {
                     let hw = cfg.display_area.width * 0.5;
                     let hh = cfg.display_area.height * 0.5;
-                    let mut nx = (self.drag_orig_x + dx_u)
-                        .clamp(hw, (g.tablet_w_mm - hw).max(hw));
-                    let mut ny = (self.drag_orig_y + dy_u)
-                        .clamp(hh, (g.tablet_h_mm - hh).max(hh));
+                    let min_x = g.origin_x + hw;
+                    let max_x = (g.origin_x + g.tablet_w_mm - hw).max(min_x);
+                    let min_y = g.origin_y + hh;
+                    let max_y = (g.origin_y + g.tablet_h_mm - hh).max(min_y);
+                    let mut nx = (self.drag_orig_x + dx_u).clamp(min_x, max_x);
+                    let mut ny = (self.drag_orig_y + dy_u).clamp(min_y, max_y);
 
                     // Snap to any monitor center within 18px
                     let vd = crate::input::get_virtual_desktop();
@@ -4003,11 +6095,11 @@ impl AppUi {
                         let mcy = (m.top - vd.top) as f32 + m.height as f32 * 0.5;
                         if (nx - mcx).abs() < 18.0 {
                             nx = mcx;
-                            self.snap_guide_x = Some(g.tablet_rect.left + mcx * g.scale);
+                            self.snap_guide_x = Some(g.tablet_rect.left + (mcx - g.origin_x) * g.scale);
                         }
                         if (ny - mcy).abs() < 18.0 {
                             ny = mcy;
-                            self.snap_guide_y = Some(g.tablet_rect.top + mcy * g.scale);
+                            self.snap_guide_y = Some(g.tablet_rect.top + (mcy - g.origin_y) * g.scale);
                         }
                     }
                     cfg.display_area.x = nx;
@@ -4033,6 +6125,7 @@ impl AppUi {
 
     fn on_mouse_leave(&mut self) {
         self.tracking_mouse_leave = false;
+        self.mouse_down = false;
         self.mouse_x = -1.0;
         self.mouse_y = -1.0;
         if self.last_hover_idx.is_some() {
@@ -4135,9 +6228,16 @@ impl AppUi {
         }
         let vd = crate::input::get_virtual_desktop();
         let mons = self.state.monitors.read().clone();
+        let (hide_non_main, main_idx) = {
+            let c = self.state.config.read();
+            (c.hide_non_main_monitors, resolve_main_monitor_index(&c, &mons, vd))
+        };
         for m in &mons {
-            let mx = g.tablet_rect.left + (m.left - vd.left) as f32 * g.scale;
-            let my = g.tablet_rect.top + (m.top - vd.top) as f32 * g.scale;
+            if hide_non_main && m.index != main_idx {
+                continue;
+            }
+            let mx = g.tablet_rect.left + ((m.left - vd.left) as f32 - g.origin_x) * g.scale;
+            let my = g.tablet_rect.top + ((m.top - vd.top) as f32 - g.origin_y) * g.scale;
             let mw = m.width as f32 * g.scale;
             let mh = m.height as f32 * g.scale;
             if x >= mx && x <= mx + mw && y >= my && y <= my + mh {
@@ -4188,17 +6288,81 @@ impl AppUi {
             }
             return;
         }
-        // Right-click on a repo chip in Plugins -> Browse -> Remove Repo
+        // Right-click on any plugin card in Plugins -> Installed -> Hide / Unhide plugin
+        if self.tab == Tab::Plugins && self.plugin_view == PluginView::Installed {
+            let clicked_plugin = self.plugin_card_rects.iter().rev().find_map(|(r, id)| {
+                if pt_in_rect(x, y, *r) {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(pid) = clicked_plugin {
+                let already_hidden = self
+                    .state
+                    .config
+                    .read()
+                    .hidden_plugins
+                    .iter()
+                    .any(|h| h == &pid);
+                self.context_plugin_id = Some(pid);
+                unsafe {
+                    let Ok(menu) = CreatePopupMenu() else {
+                        return;
+                    };
+                    let lbl: Vec<u16> = if already_hidden {
+                        "Unhide plugin\0"
+                    } else {
+                        "Hide plugin\0"
+                    }
+                    .encode_utf16()
+                    .collect();
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        CMD_PLUGIN_TOGGLE_HIDE as usize,
+                        PCWSTR(lbl.as_ptr()),
+                    );
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = SetForegroundWindow(self.hwnd);
+                    let _ = TrackPopupMenu(
+                        menu,
+                        TPM_LEFTALIGN | TPM_TOPALIGN,
+                        pt.x,
+                        pt.y,
+                        0,
+                        self.hwnd,
+                        None,
+                    );
+                    let _ = DestroyMenu(menu);
+                }
+                return;
+            }
+        }
+
+        // Right-click on a user-added custom repo chip -> Remove Repo (built-in repos cannot be removed)
         if self.tab == Tab::Plugins && self.plugin_view == PluginView::Browse {
             let clicked_repo = self.hits.iter().rev().find_map(|h| {
                 if pt_in_rect(x, y, h.rect) {
-                    if let HitAction::RepoChipNoop(idx) = h.action {
+                    if let HitAction::SelectPluginRepo(idx) = h.action {
                         return Some(idx);
                     }
                 }
                 None
             });
             if let Some(idx) = clicked_repo {
+                let is_builtin = self
+                    .state
+                    .config
+                    .read()
+                    .plugin_repos
+                    .get(idx)
+                    .map(|r| r.to_ascii_lowercase().contains("opentabletdriver/plugin-repository"))
+                    .unwrap_or(true);
+                if is_builtin {
+                    return;
+                }
                 self.context_repo_idx = Some(idx);
                 unsafe {
                     let Ok(menu) = CreatePopupMenu() else {
@@ -4266,9 +6430,17 @@ impl AppUi {
         if !pt_in_rect(x, y, g.canvas_box) {
             return;
         }
-        let (flipped, locked, osu_mon) = {
+        let (flipped, locked, osu_mon, hide_non_main, main_idx) = {
+            let vd = crate::input::get_virtual_desktop();
+            let mons = self.state.monitors.read();
             let c = self.state.config.read();
-            (c.flip_tablet_preview, c.area_locked, c.osu_playfield_monitor)
+            (
+                c.flip_tablet_preview,
+                c.area_locked,
+                c.osu_playfield_monitor,
+                c.hide_non_main_monitors,
+                resolve_main_monitor_index(&c, &mons, vd),
+            )
         };
         // Detect which monitor was right-clicked in Display view
         let mut clicked_mon: Option<usize> = None;
@@ -4276,8 +6448,11 @@ impl AppUi {
             let vd = crate::input::get_virtual_desktop();
             let mons = self.state.monitors.read();
             for m in mons.iter() {
-                let mx = g.tablet_rect.left + (m.left - vd.left) as f32 * g.scale;
-                let my = g.tablet_rect.top + (m.top - vd.top) as f32 * g.scale;
+                if hide_non_main && m.index != main_idx {
+                    continue;
+                }
+                let mx = g.tablet_rect.left + ((m.left - vd.left) as f32 - g.origin_x) * g.scale;
+                let my = g.tablet_rect.top + ((m.top - vd.top) as f32 - g.origin_y) * g.scale;
                 let mw = m.width as f32 * g.scale;
                 let mh = m.height as f32 * g.scale;
                 if x >= mx && x <= mx + mw && y >= my && y <= my + mh {
@@ -4295,6 +6470,9 @@ impl AppUi {
             if self.area_view == AreaView::Display {
                 let mons = self.state.monitors.read().clone();
                 for m in &mons {
+                    if hide_non_main && m.index != main_idx {
+                        continue;
+                    }
                     let lbl: Vec<u16> = format!("Set to Display {} ({}×{})\0", m.index + 1, m.width, m.height)
                         .encode_utf16()
                         .collect();
@@ -4305,13 +6483,15 @@ impl AppUi {
                         PCWSTR(lbl.as_ptr()),
                     );
                 }
-                let all_lbl: Vec<u16> = "Set to Full Desktop\0".encode_utf16().collect();
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    CMD_DISPLAY_SET_ALL as usize,
-                    PCWSTR(all_lbl.as_ptr()),
-                );
+                if !hide_non_main {
+                    let all_lbl: Vec<u16> = "Set to Full Desktop\0".encode_utf16().collect();
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        CMD_DISPLAY_SET_ALL as usize,
+                        PCWSTR(all_lbl.as_ptr()),
+                    );
+                }
                 if let Some(target_m) = clicked_mon {
                     let osu_lbl: Vec<u16> = format!("Show osu! Playfield (Display {})\0", target_m + 1)
                         .encode_utf16()
@@ -4330,7 +6510,10 @@ impl AppUi {
                     );
                 }
             } else {
-                let aspect_locked = self.state.config.read().lock_aspect_ratio;
+                let (aspect_locked, grid_snap) = {
+                    let c = self.state.config.read();
+                    (c.lock_aspect_ratio, c.grid_snap)
+                };
                 let asp_lbl: Vec<u16> = "Lock Aspect Ratio\0".encode_utf16().collect();
                 let asp_flags = MF_STRING | if aspect_locked { MF_CHECKED } else { MF_UNCHECKED };
                 let _ = AppendMenuW(
@@ -4338,6 +6521,15 @@ impl AppUi {
                     asp_flags,
                     CMD_CANVAS_LOCK_ASPECT as usize,
                     PCWSTR(asp_lbl.as_ptr()),
+                );
+
+                let grid_lbl: Vec<u16> = "Grid Snap\0".encode_utf16().collect();
+                let grid_flags = MF_STRING | if grid_snap { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(
+                    menu,
+                    grid_flags,
+                    CMD_CANVAS_GRID_SNAP as usize,
+                    PCWSTR(grid_lbl.as_ptr()),
                 );
 
                 let flip_lbl: Vec<u16> = "Flip Tablet Preview (180°)\0".encode_utf16().collect();
@@ -4375,16 +6567,126 @@ impl AppUi {
     }
 
     fn on_lbutton_up(&mut self) {
-        let changed = self.drag_mode != AreaDragMode::None
-            || !matches!(self.active_slider, ActiveSlider::None);
+        let was_down = self.mouse_down;
+        self.mouse_down = false;
+        let prev_slider = std::mem::replace(&mut self.active_slider, ActiveSlider::None);
+        let scrub_click = match prev_slider {
+            ActiveSlider::NumericScrub {
+                field,
+                start_val,
+                dragged: false,
+                ..
+            } => Some((field, start_val)),
+            _ => None,
+        };
+        let slider_changed = match prev_slider {
+            ActiveSlider::None => false,
+            ActiveSlider::NumericScrub { dragged, .. } => dragged,
+            _ => true,
+        };
+        let changed = self.drag_mode != AreaDragMode::None || slider_changed;
         self.drag_mode = AreaDragMode::None;
         self.snap_guide_x = None;
         self.snap_guide_y = None;
-        self.active_slider = ActiveSlider::None;
+
+        if let Some((field, val)) = scrub_click {
+            let round = self.state.config.read().round_display_values;
+            self.editing_field = Some(field);
+            self.editing_text = format_num(val, round);
+            self.render();
+            return;
+        }
         if changed {
             self.state.save_config();
             self.render();
+        } else if was_down {
+            self.render();
         }
+    }
+
+    fn resolve_cursor(&self) -> PCWSTR {
+        if self.drag_mode != AreaDragMode::None {
+            return IDC_SIZEALL;
+        }
+        match self.active_slider {
+            ActiveSlider::NumericScrub { dragged: true, .. } => return IDC_SIZEWE,
+            ActiveSlider::NumericScrub { dragged: false, .. } => return IDC_IBEAM,
+            ActiveSlider::None => {}
+            _ => return IDC_HAND,
+        }
+        if let Some(h) = self
+            .hits
+            .iter()
+            .rev()
+            .find(|h| pt_in_rect(self.mouse_x, self.mouse_y, h.rect))
+        {
+            return match h.action {
+                HitAction::FocusNumeric(_) => {
+                    if self.state.config.read().area_locked {
+                        IDC_ARROW
+                    } else {
+                        IDC_IBEAM
+                    }
+                }
+                HitAction::FocusPluginSearch => IDC_IBEAM,
+                _ => IDC_HAND,
+            };
+        }
+        if self.tab == Tab::Area && !self.state.config.read().area_locked {
+            if let Some(g) = self.canvas_geom {
+                if self.hit_test_canvas(self.mouse_x, self.mouse_y, g).is_some() {
+                    return IDC_SIZEALL;
+                }
+            }
+        }
+        IDC_ARROW
+    }
+
+    fn cycle_numeric_field(&mut self, reverse: bool) {
+        let Some(cur) = self.editing_field else {
+            return;
+        };
+        self.commit_numeric_edit();
+        let fields: &[NumericField] = if self.area_view == AreaView::Tablet {
+            &[
+                NumericField::Width,
+                NumericField::Height,
+                NumericField::PosX,
+                NumericField::PosY,
+                NumericField::Rotation,
+            ]
+        } else {
+            &[
+                NumericField::Width,
+                NumericField::Height,
+                NumericField::PosX,
+                NumericField::PosY,
+            ]
+        };
+        let pos = fields.iter().position(|&f| f == cur).unwrap_or(0);
+        let next_idx = if reverse {
+            (pos + fields.len() - 1) % fields.len()
+        } else {
+            (pos + 1) % fields.len()
+        };
+        let next = fields[next_idx];
+        let cfg = self.state.config.read();
+        let area = if self.area_view == AreaView::Tablet {
+            &cfg.tablet_area
+        } else {
+            &cfg.display_area
+        };
+        let val = match next {
+            NumericField::Width => area.width,
+            NumericField::Height => area.height,
+            NumericField::PosX => area.x,
+            NumericField::PosY => area.y,
+            NumericField::Rotation => area.rotation,
+        };
+        self.editing_field = Some(next);
+        self.editing_text = format_num(val, cfg.round_display_values);
+        drop(cfg);
+        self.render();
     }
 
     fn on_mouse_wheel(&mut self, delta: i16) {
@@ -4401,7 +6703,13 @@ impl AppUi {
         }
         if self.tab == Tab::Settings {
             self.settings_scroll_y =
-                (self.settings_scroll_y - (delta as f32 / 120.0) * 32.0).clamp(0.0, 620.0);
+                (self.settings_scroll_y - (delta as f32 / 120.0) * 32.0).clamp(0.0, 560.0);
+            self.render();
+            return;
+        }
+        if self.tab == Tab::Diagnostics {
+            self.diag_scroll_y =
+                (self.diag_scroll_y - (delta as f32 / 120.0) * 32.0).clamp(0.0, 920.0);
             self.render();
             return;
         }
@@ -4605,7 +6913,7 @@ impl AppUi {
         match action {
             HitAction::SwitchTab(t) => {
                 self.tab = t;
-                if t != Tab::Settings {
+                if t != Tab::Diagnostics {
                     self.state.diag_active.store(false, Ordering::Relaxed);
                 }
                 if t != Tab::Plugins {
@@ -4776,21 +7084,30 @@ impl AppUi {
                 }
             }
             HitAction::FocusNumeric(field) => {
-                let cfg = self.state.config.read();
-                let area = if self.area_view == AreaView::Tablet {
-                    &cfg.tablet_area
-                } else {
-                    &cfg.display_area
+                let (locked, val) = {
+                    let cfg = self.state.config.read();
+                    let area = if self.area_view == AreaView::Tablet {
+                        &cfg.tablet_area
+                    } else {
+                        &cfg.display_area
+                    };
+                    let val = match field {
+                        NumericField::Width => area.width,
+                        NumericField::Height => area.height,
+                        NumericField::PosX => area.x,
+                        NumericField::PosY => area.y,
+                        NumericField::Rotation => area.rotation,
+                    };
+                    (cfg.area_locked, val)
                 };
-                let val = match field {
-                    NumericField::Width => area.width,
-                    NumericField::Height => area.height,
-                    NumericField::PosX => area.x,
-                    NumericField::PosY => area.y,
-                    NumericField::Rotation => area.rotation,
-                };
-                self.editing_field = Some(field);
-                self.editing_text = format_num(val, cfg.round_display_values);
+                if !locked {
+                    self.active_slider = ActiveSlider::NumericScrub {
+                        field,
+                        start_x: mouse_x,
+                        start_val: val,
+                        dragged: false,
+                    };
+                }
             }
             HitAction::OpenPluginsFolder => {
                 let dir = PluginHost::plugins_dir();
@@ -4834,7 +7151,10 @@ impl AppUi {
                 self.adding_repo = true;
                 self.repo_input_text.clear();
             }
-            HitAction::RepoChipNoop(_) => {}
+            HitAction::SelectPluginRepo(idx) => {
+                self.selected_repo_idx = idx;
+                self.browse_scroll_y = 0.0;
+            }
             HitAction::InstallRepoPlugin(idx) => {
                 let plugin_opt = {
                     let mut st = self.repo_state.lock();
@@ -4876,7 +7196,7 @@ impl AppUi {
             }
             HitAction::UninstallRepoPlugin(idx) => {
                 let plugin_opt = {
-                    let mut st = self.repo_state.lock();
+                    let st = self.repo_state.lock();
                     if st.busy_folder.is_some() {
                         None
                     } else {
@@ -4979,11 +7299,254 @@ impl AppUi {
                 self.state.update_snapshot();
                 self.state.save_config();
             }
+            HitAction::ToggleRadialFollow => {
+                {
+                    let mut cfg = self.state.config.write();
+                    cfg.radial_follow.enabled = !cfg.radial_follow.enabled;
+                }
+                self.state.update_snapshot();
+                self.state.save_config();
+            }
+            HitAction::StartRfSlider {
+                kind,
+                track_x,
+                track_w,
+            } => {
+                let frac = ((mouse_x - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+                {
+                    let mut cfg = self.state.config.write();
+                    match kind {
+                        0 => cfg.radial_follow.inner_radius_mm = ((frac * 5.0) * 20.0).round() / 20.0,
+                        1 => cfg.radial_follow.outer_radius_mm = ((0.5 + frac * 14.5) * 10.0).round() / 10.0,
+                        _ => cfg.radial_follow.smoothing = ((0.05 + frac * 0.95) * 100.0).round() / 100.0,
+                    }
+                }
+                self.state.update_snapshot();
+                self.active_slider = ActiveSlider::RfSlider {
+                    kind,
+                    track_x,
+                    track_w,
+                };
+            }
+            HitAction::ToggleSpikeGuard => {
+                {
+                    let mut cfg = self.state.config.write();
+                    cfg.spike_guard.enabled = !cfg.spike_guard.enabled;
+                }
+                self.state.update_snapshot();
+                self.state.save_config();
+            }
+            HitAction::SetSgEntrySkip(n) => {
+                self.state.config.write().spike_guard.entry_skip = n.min(4);
+                self.state.update_snapshot();
+                self.state.save_config();
+            }
+            HitAction::StartSgMaxJumpSlider { track_x, track_w } => {
+                let frac = ((mouse_x - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+                self.state.config.write().spike_guard.max_jump_mm = (10.0 + frac * 110.0).round();
+                self.state.update_snapshot();
+                self.active_slider = ActiveSlider::SgMaxJump { track_x, track_w };
+            }
+            HitAction::ToggleDropRescue => {
+                {
+                    let mut cfg = self.state.config.write();
+                    cfg.drop_rescue.enabled = !cfg.drop_rescue.enabled;
+                }
+                self.state.update_snapshot();
+                self.state.save_config();
+            }
+            HitAction::StartDrTriggerSlider { track_x, track_w } => {
+                let frac = ((mouse_x - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+                self.state.config.write().drop_rescue.trigger_ms =
+                    ((1.2 + frac * 2.8) * 10.0).round() / 10.0;
+                self.state.update_snapshot();
+                self.active_slider = ActiveSlider::DrTrigger { track_x, track_w };
+            }
+            HitAction::RunLatencyScan => {
+                self.latency_report = diagnostics::run_latency_scan();
+            }
+            HitAction::ClearSavedMap => {
+                self.state.stability.lock().clear_saved();
+                {
+                    let mut cfg = self.state.config.write();
+                    cfg.safe_zone.saved_quality_grid.clear();
+                    cfg.safe_zone.margin_left_mm = 0.0;
+                    cfg.safe_zone.margin_right_mm = 0.0;
+                    cfg.safe_zone.margin_top_mm = 0.0;
+                    cfg.safe_zone.margin_bottom_mm = 0.0;
+                    cfg.safe_zone.enabled = false;
+                }
+                self.state.update_snapshot();
+                self.state.save_config();
+            }
+            HitAction::ClearDropLog => {
+                self.state.drop_log.lock().clear();
+            }
+            HitAction::CopyEventLog => {
+                let text = self
+                    .state
+                    .event_log
+                    .lock()
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                copy_to_clipboard(&text);
+            }
+            HitAction::ClearEventLog => {
+                self.state.event_log.lock().clear();
+            }
+            HitAction::ToggleNativeOverlay => {
+                {
+                    let mut cfg = self.state.config.write();
+                    cfg.overlay.enabled = !cfg.overlay.enabled;
+                }
+                self.state.update_snapshot();
+                self.state.save_config();
+            }
+            HitAction::CopyOverlayUrl => {
+                let port = self.state.config.read().overlay.port;
+                let url = format!("http://localhost:{}/", port);
+                copy_to_clipboard(&url);
+                self.overlay_copied_at = Some(std::time::Instant::now());
+            }
+            HitAction::ApplyOverlayPreset(preset_idx) => {
+                {
+                    let mut cfg = self.state.config.write();
+                    match preset_idx {
+                        0 => {
+                            // Default (dark monochrome box + white border + trail)
+                            cfg.overlay.cursor_color = "#ffffff".into();
+                            cfg.overlay.trail_color = "#ffffff".into();
+                            cfg.overlay.bg_color = "#000000".into();
+                            cfg.overlay.bg_opacity = 204;
+                            cfg.overlay.border_color = "#ffffff".into();
+                            cfg.overlay.border_opacity = 255;
+                            cfg.overlay.border_width = 1.5;
+                            cfg.overlay.trail_length_ms = 200;
+                            cfg.overlay.trail_width = 2.0;
+                            cfg.overlay.trail_smooth = false;
+                            cfg.overlay.corners_rounded = false;
+                        }
+                        1 => {
+                            // Cursor only (cursor + trail, no background, no border)
+                            cfg.overlay.cursor_color = "#ffffff".into();
+                            cfg.overlay.trail_color = "#ffffff".into();
+                            cfg.overlay.bg_opacity = 0;
+                            cfg.overlay.border_opacity = 0;
+                            cfg.overlay.border_width = 0.0;
+                            cfg.overlay.trail_length_ms = 200;
+                            cfg.overlay.trail_width = 2.0;
+                            cfg.overlay.trail_smooth = true;
+                            cfg.overlay.corners_rounded = false;
+                        }
+                        _ => {
+                            // Dot only (just the cursor dot, no trail, no background, no border)
+                            cfg.overlay.cursor_color = "#ffffff".into();
+                            cfg.overlay.trail_color = "#ffffff".into();
+                            cfg.overlay.bg_opacity = 0;
+                            cfg.overlay.border_opacity = 0;
+                            cfg.overlay.border_width = 0.0;
+                            cfg.overlay.trail_length_ms = 0;
+                            cfg.overlay.trail_width = 2.0;
+                            cfg.overlay.trail_smooth = false;
+                            cfg.overlay.corners_rounded = false;
+                        }
+                    }
+                }
+                self.state.update_snapshot();
+                self.state.save_config();
+            }
+            HitAction::PickOverlayColor(kind) => {
+                let cur_hex = {
+                    let cfg = self.state.config.read();
+                    match kind {
+                        0 => cfg.overlay.cursor_color.clone(),
+                        1 => cfg.overlay.trail_color.clone(),
+                        2 => cfg.overlay.bg_color.clone(),
+                        _ => cfg.overlay.border_color.clone(),
+                    }
+                };
+                let (ir, ig, ib) = parse_hex_rgb(&cur_hex).unwrap_or((255, 255, 255));
+                let init_cr = COLORREF((ir as u32) | ((ig as u32) << 8) | ((ib as u32) << 16));
+                let mut cust_colors = [COLORREF(0x00262424); 16];
+                let mut cc = CHOOSECOLORW {
+                    lStructSize: size_of::<CHOOSECOLORW>() as u32,
+                    hwndOwner: self.hwnd,
+                    rgbResult: init_cr,
+                    lpCustColors: cust_colors.as_mut_ptr(),
+                    Flags: CC_FULLOPEN | CC_RGBINIT,
+                    ..Default::default()
+                };
+                if unsafe { ChooseColorW(&mut cc).as_bool() } {
+                    let cr = cc.rgbResult.0;
+                    let hex = format!(
+                        "#{:02x}{:02x}{:02x}",
+                        (cr & 0xFF) as u8,
+                        ((cr >> 8) & 0xFF) as u8,
+                        ((cr >> 16) & 0xFF) as u8
+                    );
+                    {
+                        let mut cfg = self.state.config.write();
+                        match kind {
+                            0 => cfg.overlay.cursor_color = hex,
+                            1 => cfg.overlay.trail_color = hex,
+                            2 => cfg.overlay.bg_color = hex,
+                            _ => cfg.overlay.border_color = hex,
+                        }
+                    }
+                    self.state.update_snapshot();
+                    self.state.save_config();
+                }
+            }
+            HitAction::StartOverlaySlider { kind, track_x, track_w } => {
+                let frac = ((mouse_x - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+                {
+                    let mut cfg = self.state.config.write();
+                    match kind {
+                        0 => cfg.overlay.trail_length_ms = ((frac * 2000.0 / 50.0).round() * 50.0) as u32,
+                        1 => cfg.overlay.trail_width = ((1.0 + frac * 11.0) * 2.0).round() / 2.0,
+                        2 => cfg.overlay.border_width = ((frac * 8.0) * 2.0).round() / 2.0,
+                        3 => cfg.overlay.bg_opacity = (frac * 255.0).round() as u8,
+                        _ => cfg.overlay.border_opacity = (frac * 255.0).round() as u8,
+                    }
+                }
+                self.state.update_snapshot();
+                self.active_slider = ActiveSlider::OverlaySlider { kind, track_x, track_w };
+            }
+            HitAction::SetOverlaySmooth(v) => {
+                self.state.config.write().overlay.trail_smooth = v;
+                self.state.update_snapshot();
+                self.state.save_config();
+            }
+            HitAction::SetOverlayRounded(v) => {
+                self.state.config.write().overlay.corners_rounded = v;
+                self.state.update_snapshot();
+                self.state.save_config();
+            }
+            HitAction::ToggleOverlayAreaOnly => {
+                {
+                    let mut cfg = self.state.config.write();
+                    cfg.overlay.active_area_only = !cfg.overlay.active_area_only;
+                }
+                self.state.update_snapshot();
+                self.state.save_config();
+            }
+            HitAction::ToggleOverlayShowPressure => {
+                {
+                    let mut cfg = self.state.config.write();
+                    cfg.overlay.show_pressure = !cfg.overlay.show_pressure;
+                }
+                self.state.update_snapshot();
+                self.state.save_config();
+            }
+            HitAction::ToggleHiddenPluginsSection => {
+                self.show_hidden_plugins = !self.show_hidden_plugins;
+            }
             HitAction::ToggleDiagTest => {
                 let next = !self.state.diag_active.load(Ordering::Relaxed);
-                if next {
-                    self.state.stability.lock().reset();
-                }
+                // Only resets live session counters/cells; saved surface map is never touched here.
+                self.state.stability.lock().reset();
                 self.state.diag_active.store(next, Ordering::Release);
             }
             HitAction::ResetDiagTest => {
@@ -5213,11 +7776,10 @@ impl AppUi {
                 self.state.update_snapshot();
                 self.state.save_config();
             }
-            HitAction::ToggleAllowOtherMonitors => {
+            HitAction::ToggleHideNonMainMonitors => {
                 let mut cfg = self.state.config.write();
-                cfg.allow_other_monitors = !cfg.allow_other_monitors;
+                cfg.hide_non_main_monitors = !cfg.hide_non_main_monitors;
                 drop(cfg);
-                self.state.update_snapshot();
                 self.state.save_config();
             }
             HitAction::SetMainMonitor(idx) => {
@@ -5236,6 +7798,23 @@ impl AppUi {
                     self.state.save_config();
                 }
             }
+            HitAction::ToggleAutoCheckUpdates => {
+                let next = {
+                    let mut cfg = self.state.config.write();
+                    cfg.auto_check_updates = !cfg.auto_check_updates;
+                    cfg.auto_check_updates
+                };
+                self.state.save_config();
+                if next {
+                    self.trigger_update_check();
+                }
+            }
+            HitAction::CheckForUpdates => {
+                self.trigger_update_check();
+            }
+            HitAction::InstallUpdate => {
+                self.trigger_update_install();
+            }
             HitAction::ResetDefaults => {
                 *self.state.config.write() = UserConfig::default();
                 self.apply_dwm_theme();
@@ -5244,6 +7823,54 @@ impl AppUi {
                 self.state.save_config();
             }
         }
+    }
+
+    fn trigger_update_check(&self) {
+        {
+            let mut st = self.update_status.lock();
+            if matches!(*st, UpdateStatus::Checking | UpdateStatus::Downloading) {
+                return;
+            }
+            *st = UpdateStatus::Checking;
+        }
+        self.update_dirty.store(true, Ordering::Release);
+        let status = self.update_status.clone();
+        let dirty = self.update_dirty.clone();
+        std::thread::spawn(move || {
+            let next = match updater::check_latest_release() {
+                Ok(Some(info)) => UpdateStatus::Available(info),
+                Ok(None) => UpdateStatus::UpToDate,
+                Err(e) => UpdateStatus::Error(e),
+            };
+            *status.lock() = next;
+            dirty.store(true, Ordering::Release);
+        });
+    }
+
+    fn trigger_update_install(&self) {
+        let info = {
+            let mut st = self.update_status.lock();
+            let UpdateStatus::Available(info) = st.clone() else {
+                return;
+            };
+            *st = UpdateStatus::Downloading;
+            info
+        };
+        self.update_dirty.store(true, Ordering::Release);
+        let status = self.update_status.clone();
+        let dirty = self.update_dirty.clone();
+        let exit_now = self.update_exit_now.clone();
+        std::thread::spawn(move || {
+            match updater::download_and_apply_update(&info) {
+                Ok(()) => {
+                    exit_now.store(true, Ordering::Release);
+                }
+                Err(e) => {
+                    *status.lock() = UpdateStatus::Error(e);
+                    dirty.store(true, Ordering::Release);
+                }
+            }
+        });
     }
 
     fn set_plugin_prop(&mut self, type_name: &str, prop_name: &str, val: String) {
@@ -5440,6 +8067,7 @@ fn draw_toggle(
     if on {
         draw_round_fill(rt, r, rad, b_accent);
     } else {
+        draw_round_fill(rt, r, rad, b_surface);
         draw_round_stroke(rt, r, rad, b_border, 1.0);
     }
     let knob_r = (h * 0.5) - 3.0;
@@ -5485,6 +8113,7 @@ fn draw_slider(
     };
     unsafe {
         rt.FillEllipse(&knob, b_accent);
+        rt.DrawEllipse(&knob, b_border, 1.0, None);
     }
 }
 
@@ -5530,7 +8159,7 @@ unsafe extern "system" fn wnd_proc(
 
             let lx = (sx - wr.left) as f32 * 96.0 / app.dpi;
             let ly = (sy - wr.top) as f32 * 96.0 / app.dpi;
-            if ly < 34.0 {
+            if ly < 38.0 {
                 // Allow dragging the window from empty space on the integrated top bar
                 let on_control = app.hits.iter().any(|h| pt_in_rect(lx, ly, h.rect));
                 if !on_control {
@@ -5559,21 +8188,18 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_TIMER => {
+            if app.update_exit_now.load(Ordering::Acquire) {
+                app.state.shutdown.store(true, Ordering::Release);
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
             if wparam.0 == TIMER_ALERT_CHECK {
-                let count = app.state.pending_drop_alert_count.swap(0, Ordering::AcqRel);
-                if count > 0 {
-                    if let Some(tray) = &app.tray {
-                        tray.show_balloon(
-                            "Tablet Polling Drops Detected",
-                            &format!(
-                                "{} drops (>2.2 ms) occurred inside your active area.",
-                                count
-                            ),
-                        );
-                    }
+                if app.tab == Tab::Diagnostics {
+                    app.render();
                 }
                 return LRESULT(0);
             }
+            let update_dirty = app.update_dirty.swap(false, Ordering::AcqRel);
             // Check if background plugin repository fetch/install completed
             let (repo_dirty, need_rescan) = {
                 let mut st = app.repo_state.lock();
@@ -5613,7 +8239,7 @@ unsafe extern "system" fn wnd_proc(
                 app.state.pen_mm_y_x100.load(Ordering::Relaxed),
                 app.state.polling_hz_x10.load(Ordering::Relaxed),
             );
-            if repo_dirty || cal_updated || (live_tool_active && sig.1) || sig != app.last_draw_sig {
+            if update_dirty || repo_dirty || cal_updated || (live_tool_active && sig.1) || sig != app.last_draw_sig {
                 app.last_draw_sig = sig;
                 app.render();
             }
@@ -5662,8 +8288,29 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                if let Ok(cur) = LoadCursorW(None, app.resolve_cursor()) {
+                    SetCursor(cur);
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_KEYDOWN => {
-            if wparam.0 == 0x5A && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+            if wparam.0 == VK_ESCAPE.0 as usize {
+                app.editing_field = None;
+                app.editing_text.clear();
+                app.naming_preset = false;
+                app.preset_name_text.clear();
+                app.searching_plugins = false;
+                app.adding_repo = false;
+                app.repo_input_text.clear();
+                app.render();
+            } else if wparam.0 == VK_TAB.0 as usize && app.editing_field.is_some() {
+                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                app.cycle_numeric_field(shift);
+            } else if wparam.0 == 0x5A && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
                 if app.editing_field.is_none()
                     && !app.naming_preset
                     && !app.searching_plugins
@@ -5672,6 +8319,10 @@ unsafe extern "system" fn wnd_proc(
                     app.perform_undo();
                 }
             }
+            LRESULT(0)
+        }
+        m if m == crate::WM_SHOW_EXISTING => {
+            app.show_from_tray();
             LRESULT(0)
         }
         WM_KILLFOCUS => {
@@ -5720,6 +8371,53 @@ unsafe extern "system" fn wnd_proc(
                 }
                 CMD_CANVAS_LOCK_ASPECT => {
                     app.handle_action(HitAction::ToggleAspectLock, 0.0);
+                    app.render();
+                }
+                CMD_CANVAS_GRID_SNAP => {
+                    let (tw, th) = app.tablet_dims_mm();
+                    {
+                        let mut cfg = app.state.config.write();
+                        cfg.grid_snap = !cfg.grid_snap;
+                        if cfg.grid_snap && !cfg.area_locked {
+                            let (step_x, step_y) = tablet_grid_steps_mm(
+                                tw,
+                                cfg.tablet_area.width,
+                                cfg.tablet_area.height,
+                            );
+                            let hw = cfg.tablet_area.width * 0.5;
+                            let hh = cfg.tablet_area.height * 0.5;
+                            let (min_x, max_x, min_y, max_y) =
+                                if cfg.safe_zone.enabled && cfg.safe_zone.has_margins() {
+                                    let lo_x = cfg.safe_zone.margin_left_mm + hw;
+                                    let hi_x = (tw - cfg.safe_zone.margin_right_mm - hw).max(lo_x);
+                                    let lo_y = cfg.safe_zone.margin_top_mm + hh;
+                                    let hi_y = (th - cfg.safe_zone.margin_bottom_mm - hh).max(lo_y);
+                                    (lo_x, hi_x, lo_y, hi_y)
+                                } else {
+                                    (hw, (tw - hw).max(hw), hh, (th - hh).max(hh))
+                                };
+                            let cx = tw * 0.5;
+                            let cy = th * 0.5;
+                            let k_min_x = ((min_x - cx) / step_x).ceil();
+                            let k_max_x = ((max_x - cx) / step_x).floor();
+                            if k_min_x <= k_max_x {
+                                let k = ((cfg.tablet_area.x - cx) / step_x)
+                                    .round()
+                                    .clamp(k_min_x, k_max_x);
+                                cfg.tablet_area.x = cx + k * step_x;
+                            }
+                            let k_min_y = ((min_y - cy) / step_y).ceil();
+                            let k_max_y = ((max_y - cy) / step_y).floor();
+                            if k_min_y <= k_max_y {
+                                let k = ((cfg.tablet_area.y - cy) / step_y)
+                                    .round()
+                                    .clamp(k_min_y, k_max_y);
+                                cfg.tablet_area.y = cy + k * step_y;
+                            }
+                        }
+                    }
+                    app.state.update_snapshot();
+                    app.state.save_config();
                     app.render();
                 }
                 CMD_CANVAS_FLIP_PREVIEW => {
@@ -5806,6 +8504,20 @@ unsafe extern "system" fn wnd_proc(
                         app.render();
                     }
                 }
+                CMD_PLUGIN_TOGGLE_HIDE => {
+                    if let Some(pid) = app.context_plugin_id.take() {
+                        {
+                            let mut cfg = app.state.config.write();
+                            if let Some(pos) = cfg.hidden_plugins.iter().position(|h| h == &pid) {
+                                cfg.hidden_plugins.remove(pos);
+                            } else {
+                                cfg.hidden_plugins.push(pid);
+                            }
+                        }
+                        app.state.save_config();
+                        app.render();
+                    }
+                }
                 c if c >= CMD_DISPLAY_SET_MON_BASE && c < CMD_DISPLAY_SET_MON_BASE + 32 => {
                     app.snap_display_to_monitor((c - CMD_DISPLAY_SET_MON_BASE) as i32);
                 }
@@ -5833,5 +8545,48 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Computes center-symmetric grid cell spacing (step_x, step_y) in mm from both tablet width
+/// and current area dimensions so all 4 edges and the center of the area always land exactly on
+/// grid intersections (~30 columns across the tablet).
+fn tablet_grid_steps_mm(tw_mm: f32, area_w_mm: f32, area_h_mm: f32) -> (f32, f32) {
+    let target = (tw_mm / 30.0).clamp(2.5, 10.0);
+    let half_w = (area_w_mm * 0.5).max(1.0);
+    let half_h = (area_h_mm * 0.5).max(1.0);
+    let half_cols = (half_w / target).round().max(1.0);
+    let half_rows = (half_h / target).round().max(1.0);
+    (half_w / half_cols, half_h / half_rows)
+}
+
+/// Resolves the user's selected main monitor (always respects `cfg.monitor_index` when set,
+/// otherwise falls back to the Windows primary monitor).
+fn resolve_main_monitor_index(
+    cfg: &UserConfig,
+    mons: &[crate::input::MonitorInfo],
+    _vd: crate::input::VirtualDesktop,
+) -> usize {
+    if cfg.monitor_index >= 0 && (cfg.monitor_index as usize) < mons.len() {
+        return cfg.monitor_index as usize;
+    }
+    mons.iter()
+        .find(|m| m.is_primary)
+        .map(|m| m.index)
+        .unwrap_or(0)
+}
+
+fn copy_to_clipboard(text: &str) {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    if let Ok(mut child) = Command::new("clip")
+        .stdin(Stdio::piped())
+        .creation_flags(0x0800_0000)
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
     }
 }

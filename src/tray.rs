@@ -71,6 +71,7 @@ impl TrayIcon {
         }
     }
 
+    #[allow(dead_code)]
     pub fn show_balloon(&self, title: &str, body: &str) {
         if !self.added {
             return;

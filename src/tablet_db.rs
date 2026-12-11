@@ -20,6 +20,7 @@ pub struct PenSpec {
     #[serde(rename = "MaxPressure")]
     pub max_pressure: u32,
     #[serde(rename = "ButtonCount", default)]
+    #[allow(dead_code)]
     pub button_count: u32,
 }
 
@@ -64,6 +65,7 @@ pub struct DeviceMatchSpec {
     pub vendor_id: u16,
     pub product_id: u16,
     pub input_report_length: Option<u32>,
+    #[allow(dead_code)]
     pub output_report_length: Option<u32>,
     pub report_parser: String,
     pub feature_init_reports: Vec<Vec<u8>>,
