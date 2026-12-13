@@ -62,7 +62,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, CW_USEDEFAULT, GWLP_USERDATA, HICON,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, ICON_BIG, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZEWE, LR_DEFAULTCOLOR,
-    MF_CHECKED, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+    MF_CHECKED, MF_GRAYED, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN, WM_CHAR,
     WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
@@ -76,6 +76,7 @@ const CMD_CANVAS_FLIP_PREVIEW: u32 = 1010;
 const CMD_CANVAS_LOCK_AREA: u32 = 1013;
 const CMD_CANVAS_LOCK_ASPECT: u32 = 1014;
 const CMD_CANVAS_GRID_SNAP: u32 = 1015;
+const CMD_CANVAS_CENTER_AREA: u32 = 1016;
 const CMD_PRESET_OVERWRITE: u32 = 1011;
 const CMD_PRESET_DELETE: u32 = 1012;
 const CMD_DISPLAY_SET_ALL: u32 = 1020;
@@ -6532,6 +6533,15 @@ impl AppUi {
                     PCWSTR(grid_lbl.as_ptr()),
                 );
 
+                let center_lbl: Vec<u16> = "Center Area\0".encode_utf16().collect();
+                let center_flags = MF_STRING | if locked { MF_GRAYED } else { Default::default() };
+                let _ = AppendMenuW(
+                    menu,
+                    center_flags,
+                    CMD_CANVAS_CENTER_AREA as usize,
+                    PCWSTR(center_lbl.as_ptr()),
+                );
+
                 let flip_lbl: Vec<u16> = "Flip Tablet Preview (180°)\0".encode_utf16().collect();
                 let flip_flags = MF_STRING | if flipped { MF_CHECKED } else { MF_UNCHECKED };
                 let _ = AppendMenuW(
@@ -8419,6 +8429,20 @@ unsafe extern "system" fn wnd_proc(
                     app.state.update_snapshot();
                     app.state.save_config();
                     app.render();
+                }
+                CMD_CANVAS_CENTER_AREA => {
+                    let (tw, th) = app.tablet_dims_mm();
+                    if !app.state.config.read().area_locked {
+                        app.push_undo();
+                        {
+                            let mut cfg = app.state.config.write();
+                            cfg.tablet_area.x = tw * 0.5;
+                            cfg.tablet_area.y = th * 0.5;
+                        }
+                        app.state.update_snapshot();
+                        app.state.save_config();
+                        app.render();
+                    }
                 }
                 CMD_CANVAS_FLIP_PREVIEW => {
                     {
