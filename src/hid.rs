@@ -51,6 +51,7 @@ struct OpenedTablet {
     input_len: usize,
     output_len: usize,
     feature_len: usize,
+    device_path: String,
 }
 
 impl Drop for OpenedTablet {
@@ -211,6 +212,7 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
         let mut last_report_qpc = 0i64;
         let mut last_filter_qpc = 0i64;
         let mut last_diag_qpc = 0i64;
+        let mut last_presence_check_qpc = qpc_now();
         let mut last_alert_pkt_qpc = 0i64;
         let mut alert_base_ms = 0.0f32;
         let mut alert_stable_pkts = 0u32;
@@ -339,6 +341,16 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                             }
                         } else {
                             let now = qpc_now();
+                            let device_change =
+                                state.rescan_requested.swap(false, Ordering::AcqRel);
+                            if device_change
+                                || (now - last_presence_check_qpc) as f64 / qpc_freq_f64 >= 1.0
+                            {
+                                last_presence_check_qpc = now;
+                                if !is_hid_device_path_present(&tablet.device_path) {
+                                    break;
+                                }
+                            }
                             if rs_pacing {
                                 // Emit resampled cursor position on exact QPC tick cadence
                                 if last_rs_pkt_qpc > 0
@@ -401,7 +413,6 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
             };
 
             if !got_data || bytes_read == 0 {
-                state.log_event(format!("Disconnected: {}", info.name));
                 break;
             }
 
@@ -736,6 +747,8 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                             report_count_window = 0;
                             window_start_qpc = t0;
                         }
+                    }
+                    if t0 != 0 {
                         last_report_qpc = t0;
                     }
                 }
@@ -759,6 +772,9 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
             unsafe {
                 let _ = CloseHandle(event);
             }
+        }
+        if !state.shutdown.load(Ordering::Relaxed) {
+            state.log_event(format!("Disconnected: {}", info.name));
         }
         injector.release_all();
         state.is_connected.store(false, Ordering::Release);
@@ -803,6 +819,81 @@ fn send_init_reports(tablet: &OpenedTablet) {
         unsafe {
             let _ = WriteFile(tablet.handle, Some(&buf), Some(&mut written), None);
         }
+    }
+}
+
+/// Checks whether a previously opened HID interface path is still present.
+/// SetupDi is used instead of an IOCTL so a pending overlapped read cannot block
+/// the check, which is important when a USB tablet is unplugged while idle.
+fn is_hid_device_path_present(device_path: &str) -> bool {
+    unsafe {
+        let hid_guid = HidD_GetHidGuid();
+        let Ok(dev_info) = SetupDiGetClassDevsW(
+            Some(&hid_guid),
+            PCWSTR(null()),
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        ) else {
+            return true;
+        };
+
+        let mut index = 0u32;
+        let mut present = false;
+        loop {
+            let mut if_data = SP_DEVICE_INTERFACE_DATA::default();
+            if_data.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+            if SetupDiEnumDeviceInterfaces(dev_info, None, &hid_guid, index, &mut if_data).is_err()
+            {
+                break;
+            }
+            index += 1;
+
+            let mut required_size = 0u32;
+            let _ = SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &if_data,
+                None,
+                0,
+                Some(&mut required_size),
+                None,
+            );
+            if required_size == 0 {
+                continue;
+            }
+
+            let mut detail_buf = vec![0u8; required_size as usize];
+            let detail_ptr = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+            (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            if SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &if_data,
+                Some(detail_ptr),
+                required_size,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                continue;
+            }
+
+            let path_ptr = &(*detail_ptr).DevicePath[0] as *const u16;
+            let mut path_len = 0usize;
+            while *path_ptr.add(path_len) != 0 {
+                path_len += 1;
+            }
+            if path_len == 0 {
+                continue;
+            }
+            let current =
+                String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, path_len));
+            if current.eq_ignore_ascii_case(device_path) {
+                present = true;
+                break;
+            }
+        }
+        let _ = SetupDiDestroyDeviceInfoList(dev_info);
+        present
     }
 }
 
@@ -859,6 +950,12 @@ fn find_and_open_tablet(db: &TabletDatabase) -> Option<OpenedTablet> {
             }
 
             let path_ptr = &(*detail_ptr).DevicePath[0] as *const u16;
+            let mut path_len = 0usize;
+            while *path_ptr.add(path_len) != 0 {
+                path_len += 1;
+            }
+            let device_path =
+                String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, path_len));
             let handle = match CreateFileW(
                 PCWSTR(path_ptr),
                 (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
@@ -906,6 +1003,7 @@ fn find_and_open_tablet(db: &TabletDatabase) -> Option<OpenedTablet> {
                     input_len: caps.InputReportByteLength as usize,
                     output_len: caps.OutputReportByteLength as usize,
                     feature_len: caps.FeatureReportByteLength as usize,
+                    device_path,
                 });
                 break;
             }

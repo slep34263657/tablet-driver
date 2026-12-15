@@ -6,6 +6,7 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 
 pub const STABILITY_GRID_W: usize = 48;
 pub const STABILITY_GRID_H: usize = 30;
@@ -638,14 +639,14 @@ impl SharedState {
     }
 
     pub fn log_event(&self, msg: impl AsRef<str>) {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let hh = (secs / 3600) % 24;
-        let mm = (secs / 60) % 60;
-        let ss = secs % 60;
-        let line = format!("[{:02}:{:02}:{:02}] {}", hh, mm, ss, msg.as_ref());
+        let now = unsafe { GetLocalTime() };
+        let line = format!(
+            "[{:02}:{:02}:{:02}] {}",
+            now.wHour,
+            now.wMinute,
+            now.wSecond,
+            msg.as_ref()
+        );
         let mut log = self.event_log.lock();
         if log.len() >= 40 {
             log.pop_front();
