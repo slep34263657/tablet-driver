@@ -147,11 +147,13 @@ mod tests {
         let mons = vec![crate::input::MonitorInfo {
             index: 0,
             name: "Display 1".into(),
+            device_name: String::new(),
             left: 0,
             top: 0,
             width: 1920,
             height: 1080,
             refresh_hz: 240,
+            orientation_deg: 0,
             is_primary: true,
         }];
         let snap = MappingSnapshot::from_config(&cfg, &mons);
@@ -184,16 +186,96 @@ mod tests {
     }
 
     #[test]
-    fn benchmark_100k_1000hz_reports_sub_microsecond() {
-        let cfg = UserConfig::default();
+    fn mirror_input_transform_math() {
+        let mut cfg = UserConfig::default();
+        cfg.tablet_area.width = 80.0;
+        cfg.tablet_area.height = 45.0;
+        cfg.tablet_area.x = 76.0;
+        cfg.tablet_area.y = 47.5;
+        cfg.tablet_area.rotation = 0.0;
+        cfg.monitor_index = 0;
+        cfg.display_area.width = 1920.0;
+        cfg.display_area.height = 1080.0;
+        cfg.display_area.x = 960.0;
+        cfg.display_area.y = 540.0;
+
         let mons = vec![crate::input::MonitorInfo {
             index: 0,
             name: "Display 1".into(),
+            device_name: String::new(),
             left: 0,
             top: 0,
             width: 1920,
             height: 1080,
             refresh_hz: 240,
+            orientation_deg: 0,
+            is_primary: true,
+        }];
+
+        // Top-left corner of active area: (36 mm, 25 mm) -> raw (3600, 2500)
+        // Base (no mirror, no rotation) maps to (vd.left, vd.top)
+        let mut cfg_mx = cfg.clone();
+        cfg_mx.mirror_x = true;
+        let snap_mx = MappingSnapshot::from_config(&cfg_mx, &mons);
+        let (sx, sy, _, _) =
+            snap_mx.map_raw_to_screen(3600.0, 2500.0, 152.0, 95.0, 15200.0, 9500.0);
+        assert!((sx - (snap_mx.vd.left as f32 + 1920.0)).abs() < 0.01);
+        assert!((sy - snap_mx.vd.top as f32).abs() < 0.01);
+        let fast_mx = snap_mx.build_fast_transform(152.0, 95.0, 15200.0, 9500.0, 2047);
+        let (nx, ny) = fast_mx.raw_to_norm_area(3600.0, 2500.0);
+        assert!((nx - 1.0).abs() < 0.001);
+        assert!((ny - 0.0).abs() < 0.001);
+
+        let mut cfg_my = cfg.clone();
+        cfg_my.mirror_y = true;
+        let snap_my = MappingSnapshot::from_config(&cfg_my, &mons);
+        let (sx, sy, _, _) =
+            snap_my.map_raw_to_screen(3600.0, 2500.0, 152.0, 95.0, 15200.0, 9500.0);
+        assert!((sx - snap_my.vd.left as f32).abs() < 0.01);
+        assert!((sy - (snap_my.vd.top as f32 + 1080.0)).abs() < 0.01);
+        let fast_my = snap_my.build_fast_transform(152.0, 95.0, 15200.0, 9500.0, 2047);
+        let (nx, ny) = fast_my.raw_to_norm_area(3600.0, 2500.0);
+        assert!((nx - 0.0).abs() < 0.001);
+        assert!((ny - 1.0).abs() < 0.001);
+
+        // Both mirrors combined should match 180-degree rotation at any point inside the area
+        let mut cfg_m180 = cfg.clone();
+        cfg_m180.mirror_x = true;
+        cfg_m180.mirror_y = true;
+        let mut cfg_r180 = cfg.clone();
+        cfg_r180.tablet_area.rotation = 180.0;
+        let snap_m180 = MappingSnapshot::from_config(&cfg_m180, &mons);
+        let snap_r180 = MappingSnapshot::from_config(&cfg_r180, &mons);
+        let fast_m180 = snap_m180.build_fast_transform(152.0, 95.0, 15200.0, 9500.0, 2047);
+        let fast_r180 = snap_r180.build_fast_transform(152.0, 95.0, 15200.0, 9500.0, 2047);
+        for (rx, ry) in [(3600.0, 2500.0), (5400.0, 3900.0), (9800.0, 6100.0)] {
+            let (sx_m, sy_m, _, _) =
+                snap_m180.map_raw_to_screen(rx, ry, 152.0, 95.0, 15200.0, 9500.0);
+            let (sx_r, sy_r, _, _) =
+                snap_r180.map_raw_to_screen(rx, ry, 152.0, 95.0, 15200.0, 9500.0);
+            assert!((sx_m - sx_r).abs() < 0.01);
+            assert!((sy_m - sy_r).abs() < 0.01);
+            let (ax_m, ay_m, in_m) = fast_m180.raw_to_abs(rx, ry);
+            let (ax_r, ay_r, in_r) = fast_r180.raw_to_abs(rx, ry);
+            assert_eq!(in_m, in_r);
+            assert!((ax_m - ax_r).abs() <= 1);
+            assert!((ay_m - ay_r).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn benchmark_100k_1000hz_reports_sub_microsecond() {
+        let cfg = UserConfig::default();
+        let mons = vec![crate::input::MonitorInfo {
+            index: 0,
+            name: "Display 1".into(),
+            device_name: String::new(),
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 240,
+            orientation_deg: 0,
             is_primary: true,
         }];
         let snap = MappingSnapshot::from_config(&cfg, &mons);

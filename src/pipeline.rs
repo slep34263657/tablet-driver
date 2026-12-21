@@ -287,6 +287,8 @@ pub struct MappingSnapshot {
     pub tablet_area_h: f32,
     pub cos_rot: f32,
     pub sin_rot: f32,
+    pub mirror_x: bool,
+    pub mirror_y: bool,
     pub target_left: f32,
     pub target_top: f32,
     pub target_w: f32,
@@ -351,6 +353,8 @@ impl MappingSnapshot {
             tablet_area_h: cfg.tablet_area.height.max(1.0),
             cos_rot: rad.cos(),
             sin_rot: rad.sin(),
+            mirror_x: cfg.mirror_x,
+            mirror_y: cfg.mirror_y,
             target_left,
             target_top,
             target_w,
@@ -404,9 +408,15 @@ impl MappingSnapshot {
         let rx = dx * self.cos_rot - dy * self.sin_rot;
         let ry = dx * self.sin_rot + dy * self.cos_rot;
 
-        // Normalize to [0, 1] inside active area
-        let nx = ((rx / self.tablet_area_w) + 0.5).clamp(0.0, 1.0);
-        let ny = ((ry / self.tablet_area_h) + 0.5).clamp(0.0, 1.0);
+        // Normalize to [0, 1] inside active area (with optional horizontal/vertical mirror)
+        let mut nx = ((rx / self.tablet_area_w) + 0.5).clamp(0.0, 1.0);
+        let mut ny = ((ry / self.tablet_area_h) + 0.5).clamp(0.0, 1.0);
+        if self.mirror_x {
+            nx = 1.0 - nx;
+        }
+        if self.mirror_y {
+            ny = 1.0 - ny;
+        }
 
         let sx = self.target_left + nx * self.target_w;
         let sy = self.target_top + ny * self.target_h;
@@ -424,8 +434,8 @@ impl MappingSnapshot {
     ) -> FastTransform {
         let sx_mm = width_mm / max_x.max(1.0);
         let sy_mm = height_mm / max_y.max(1.0);
-        let inv_w = 1.0 / self.tablet_area_w.max(1.0);
-        let inv_h = 1.0 / self.tablet_area_h.max(1.0);
+        let inv_w = (if self.mirror_x { -1.0 } else { 1.0 }) / self.tablet_area_w.max(1.0);
+        let inv_h = (if self.mirror_y { -1.0 } else { 1.0 }) / self.tablet_area_h.max(1.0);
         let inv_vd_w = 65536.0 / (self.vd.width.max(1) as f32);
         let inv_vd_h = 65536.0 / (self.vd.height.max(1) as f32);
 

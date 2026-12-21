@@ -2,8 +2,10 @@ use std::mem::size_of;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS,
-    HDC, HMONITOR, MONITORINFOEXW,
+    ChangeDisplaySettingsExW, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW,
+    CDS_UPDATEREGISTRY, DEVMODEW, DEVMODE_DISPLAY_ORIENTATION, DISP_CHANGE_SUCCESSFUL,
+    DMDO_180, DMDO_270, DMDO_90, DMDO_DEFAULT, DM_DISPLAYORIENTATION, DM_PELSHEIGHT,
+    DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
@@ -19,11 +21,13 @@ pub struct MonitorInfo {
     pub index: usize,
     #[allow(dead_code)]
     pub name: String,
+    pub device_name: String,
     pub left: i32,
     pub top: i32,
     pub width: i32,
     pub height: i32,
     pub refresh_hz: u32,
+    pub orientation_deg: u32,
     pub is_primary: bool,
 }
 
@@ -72,14 +76,21 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
             } else {
                 format!("Display {} ({}x{})", idx + 1, width, height)
             };
+            let dev_len = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let device_name = String::from_utf16_lossy(&info.szDevice[..dev_len]);
             let mut dm = DEVMODEW::default();
             dm.dmSize = size_of::<DEVMODEW>() as u16;
-            let refresh_hz = if EnumDisplaySettingsW(
+            let got_mode = EnumDisplaySettingsW(
                 PCWSTR(info.szDevice.as_ptr()),
                 ENUM_CURRENT_SETTINGS,
                 &mut dm,
             )
-            .as_bool()
+            .as_bool();
+            let refresh_hz = if got_mode
                 && dm.dmDisplayFrequency >= 30
                 && dm.dmDisplayFrequency <= 1000
             {
@@ -87,14 +98,26 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
             } else {
                 60
             };
+            let orientation_deg = if got_mode {
+                match dm.Anonymous1.Anonymous2.dmDisplayOrientation {
+                    DMDO_90 => 90,
+                    DMDO_180 => 180,
+                    DMDO_270 => 270,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
             list.push(MonitorInfo {
                 index: idx,
                 name,
+                device_name,
                 left: r.left,
                 top: r.top,
                 width,
                 height,
                 refresh_hz,
+                orientation_deg,
                 is_primary,
             });
         }
@@ -115,11 +138,13 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
         list.push(MonitorInfo {
             index: 0,
             name: format!("Display 1 ({}x{})", vd.width, vd.height),
+            device_name: String::new(),
             left: vd.left,
             top: vd.top,
             width: vd.width,
             height: vd.height,
             refresh_hz: 60,
+            orientation_deg: 0,
             is_primary: true,
         });
     } else {
@@ -135,6 +160,56 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
         }
     }
     list
+}
+
+/// Rotates a specific Windows monitor (`device_name`, e.g. `\\.\DISPLAY1`) to 0, 90, 180, or 270 degrees.
+/// Returns `Ok(true)` if orientation changed, `Ok(false)` if already at `target_deg`.
+pub fn set_monitor_rotation(device_name: &str, target_deg: u32) -> Result<bool, String> {
+    if device_name.is_empty() {
+        return Err("No display device name".to_string());
+    }
+    let target_dmdo: DEVMODE_DISPLAY_ORIENTATION = match target_deg % 360 {
+        0 => DMDO_DEFAULT,
+        90 => DMDO_90,
+        180 => DMDO_180,
+        270 => DMDO_270,
+        other => return Err(format!("Unsupported rotation {other}")),
+    };
+    let dev_w: Vec<u16> = device_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut dm = DEVMODEW::default();
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        if !EnumDisplaySettingsW(PCWSTR(dev_w.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
+        {
+            return Err("Failed to query display settings".to_string());
+        }
+        let cur_dmdo = dm.Anonymous1.Anonymous2.dmDisplayOrientation;
+        if cur_dmdo == target_dmdo {
+            return Ok(false);
+        }
+        let cur_portrait = cur_dmdo == DMDO_90 || cur_dmdo == DMDO_270;
+        let tgt_portrait = target_dmdo == DMDO_90 || target_dmdo == DMDO_270;
+        if cur_portrait != tgt_portrait {
+            std::mem::swap(&mut dm.dmPelsWidth, &mut dm.dmPelsHeight);
+        }
+        dm.Anonymous1.Anonymous2.dmDisplayOrientation = target_dmdo;
+        dm.dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT;
+        let res = ChangeDisplaySettingsExW(
+            PCWSTR(dev_w.as_ptr()),
+            Some(&dm),
+            None,
+            CDS_UPDATEREGISTRY,
+            None,
+        );
+        if res == DISP_CHANGE_SUCCESSFUL {
+            Ok(true)
+        } else {
+            Err(format!("ChangeDisplaySettingsExW returned {}", res.0))
+        }
+    }
 }
 
 /// Stateful absolute mouse injector using Win32 SendInput.

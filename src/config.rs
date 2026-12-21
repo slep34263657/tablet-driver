@@ -96,6 +96,12 @@ pub struct AreaPreset {
     pub display_area: Option<AreaRect>,
     pub lock_aspect_ratio: bool,
     pub monitor_index: i32,
+    #[serde(default)]
+    pub mirror_x: bool,
+    #[serde(default)]
+    pub mirror_y: bool,
+    #[serde(default)]
+    pub monitor_rotation: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,6 +308,9 @@ pub struct UserConfig {
     pub disable_pen_buttons: bool,
     pub hide_non_main_monitors: bool,
     pub flip_tablet_preview: bool,
+    pub flip_display_with_area: bool,
+    pub mirror_x: bool,
+    pub mirror_y: bool,
     pub grid_snap: bool,
     pub area_locked: bool,
     pub round_display_values: bool,
@@ -355,6 +364,9 @@ impl Default for UserConfig {
             disable_pen_buttons: true,
             hide_non_main_monitors: false,
             flip_tablet_preview: false,
+            flip_display_with_area: false,
+            mirror_x: false,
+            mirror_y: false,
             grid_snap: false,
             area_locked: false,
             round_display_values: false,
