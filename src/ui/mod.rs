@@ -32,11 +32,12 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTypography,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_CAPTION_COLOR,
@@ -366,6 +367,7 @@ enum HitAction {
         track_w: f32,
     },
     SetTheme(ThemeMode),
+    StepZoom(i8),
     SetAccent(AccentPreset),
     SelectCustomAccent(usize),
     AddCustomAccent,
@@ -432,6 +434,10 @@ struct AppUi {
     fmt_small_center: IDWriteTextFormat,
     fmt_small_right: IDWriteTextFormat,
     fmt_heading: IDWriteTextFormat,
+    fmt_mono: IDWriteTextFormat,
+    fmt_mono_center: IDWriteTextFormat,
+    fmt_mono_right: IDWriteTextFormat,
+    tnum_typography: Option<IDWriteTypography>,
 
     tray: Option<TrayIcon>,
     visible: bool,
@@ -573,10 +579,38 @@ pub fn run_ui(state: Arc<SharedState>, start_minimized: bool) {
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         );
         let fmt_heading = mk_fmt(
-            13.5,
+            14.5,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
+        let mk_mono = |size: f32, align| -> IDWriteTextFormat {
+            let font: Vec<u16> = "Consolas\0".encode_utf16().collect();
+            let locale: Vec<u16> = "en-us\0".encode_utf16().collect();
+            let fmt = dwrite_factory
+                .CreateTextFormat(
+                    PCWSTR(font.as_ptr()),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    PCWSTR(locale.as_ptr()),
+                )
+                .expect("CreateTextFormat");
+            let _ = fmt.SetTextAlignment(align);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            fmt
+        };
+        let fmt_mono = mk_mono(11.5, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let fmt_mono_center = mk_mono(11.0, DWRITE_TEXT_ALIGNMENT_CENTER);
+        let fmt_mono_right = mk_mono(11.5, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        let tnum_typography = dwrite_factory.CreateTypography().ok().and_then(|typo| {
+            let feat = DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            };
+            typo.AddFontFeature(feat).ok().map(|_| typo)
+        });
 
         let hinstance = GetModuleHandleW(None).unwrap();
         let class_w: Vec<u16> = WINDOW_CLASS_NAME
@@ -645,7 +679,8 @@ pub fn run_ui(state: Arc<SharedState>, start_minimized: bool) {
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-        let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+        let zoom = state.config.read().ui_zoom.clamp(0.75, 1.50);
+        let dpi = GetDpiForWindow(hwnd).max(96) as f32 * zoom;
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let width = ((rc.right - rc.left) as f32) * 96.0 / dpi;
@@ -675,6 +710,10 @@ pub fn run_ui(state: Arc<SharedState>, start_minimized: bool) {
             fmt_small_center,
             fmt_small_right,
             fmt_heading,
+            fmt_mono,
+            fmt_mono_center,
+            fmt_mono_right,
+            tnum_typography,
             tray,
             visible: !start_minimized,
             dpi,
@@ -826,6 +865,7 @@ impl AppUi {
                 presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
             };
             if let Ok(rt) = self.d2d_factory.CreateHwndRenderTarget(&props, &hwnd_props) {
+                rt.SetDpi(self.dpi, self.dpi);
                 self.rt = Some(rt.clone());
                 Some(rt)
             } else {
@@ -1186,7 +1226,7 @@ impl AppUi {
             let status_str = if connected {
                 if hz_x10 > 0 {
                     format!(
-                        "{}  ·  {:.0} Hz  ·  {:.2} ms",
+                        "{}   {:.0} Hz   {:.2} ms",
                         tab_name,
                         hz_x10 as f32 / 10.0,
                         lat_ns as f32 / 1_000_000.0
@@ -1210,10 +1250,12 @@ impl AppUi {
                 bottom: top_h,
             };
             if status_r.right > status_r.left + 24.0 {
-            draw_text(
+            draw_text_tabular(
                 &rt,
+                &self.dwrite_factory,
+                self.tnum_typography.as_ref(),
                 &status_str,
-                &self.fmt_small_right,
+                &self.fmt_mono_right,
                 status_r,
                 if connected { &b_sec } else { &b_hint },
             );
@@ -1245,16 +1287,16 @@ impl AppUi {
                     &b_err,
                 ),
                 Tab::Plugins => self.render_plugins_tab(
-                    &rt, body, &b_surface, &b_hover, &b_border, &b_text, &b_sec, &b_hint,
-                    &b_accent, &b_err,
+                    &rt, body, &b_surface, &b_hover, &b_border, &b_hairline, &b_text, &b_sec,
+                    &b_hint, &b_accent, &b_err,
                 ),
                 Tab::Settings => self.render_settings_tab(
-                    &rt, body, &b_surface, &b_hover, &b_border, &b_text, &b_sec, &b_hint,
-                    &b_accent, &b_err,
+                    &rt, body, &b_surface, &b_hover, &b_border, &b_hairline, &b_text, &b_sec,
+                    &b_hint, &b_accent, &b_err,
                 ),
                 Tab::Diagnostics => self.render_diagnostics_tab(
-                    &rt, body, &b_surface, &b_hover, &b_border, &b_text, &b_sec, &b_hint,
-                    &b_accent, &b_err,
+                    &rt, body, &b_surface, &b_hover, &b_border, &b_hairline, &b_text, &b_sec,
+                    &b_hint, &b_accent, &b_err,
                 ),
             }
             // Clip body hit rects to below the top bar so scrolled content never blocks tab clicks
@@ -1474,7 +1516,13 @@ impl AppUi {
             // Sharp 90-degree physical digitizer surface + subtle crosshairs + cable side indicator
             unsafe {
                 rt.FillRectangle(&tablet_rect, b_surface_subtle);
-                rt.DrawRectangle(&tablet_rect, b_border, 1.0, None);
+                let snapped_tab = D2D_RECT_F {
+                    left: tablet_rect.left.round() + 0.5,
+                    top: tablet_rect.top.round() + 0.5,
+                    right: tablet_rect.right.round() - 0.5,
+                    bottom: tablet_rect.bottom.round() - 0.5,
+                };
+                rt.DrawRectangle(&snapped_tab, b_border, 1.0, None);
 
                 // Blocked bad edge zones (from 1000Hz Stability surface map)
                 if cfg.safe_zone.enabled && cfg.safe_zone.has_margins() {
@@ -1740,7 +1788,7 @@ impl AppUi {
                         right: cx + 80.0,
                         bottom: area_r.top - 2.0,
                     };
-                    draw_text(rt, &w_lbl, &self.fmt_small_center, w_rect, b_sec);
+                    draw_text(rt, &w_lbl, &self.fmt_mono_center, w_rect, b_sec);
 
                     // Height centered outside the left edge rotated -90° along the Y axis
                     let h_lbl = format!(
@@ -1756,7 +1804,7 @@ impl AppUi {
                         right: h_anchor_x + 80.0,
                         bottom: cy + 8.0,
                     };
-                    draw_text(rt, &h_lbl, &self.fmt_small_center, h_rect, b_sec);
+                    draw_text(rt, &h_lbl, &self.fmt_mono_center, h_rect, b_sec);
                 }
 
                 rt.SetTransform(&Matrix3x2::identity());
@@ -1778,7 +1826,7 @@ impl AppUi {
             }
 
             let mirror_lbl = if cfg.mirror_x && cfg.mirror_y {
-                "Flipped 180° · "
+                "Flipped 180°   "
             } else {
                 ""
             };
@@ -1790,7 +1838,7 @@ impl AppUi {
                 right: canvas_box.right,
                 bottom: sw_y + 22.0,
             };
-            draw_text(rt, &dim_hint, &self.fmt_small_right, dim_r, b_hint);
+            draw_text(rt, &dim_hint, &self.fmt_mono_right, dim_r, b_hint);
         } else {
             // Display mapping canvas: shows all monitors (or only the main monitor when hidden)
             let vd = crate::input::get_virtual_desktop();
@@ -1964,7 +2012,7 @@ impl AppUi {
                     draw_text(
                         rt,
                         &w_lbl,
-                        &self.fmt_small_center,
+                        &self.fmt_mono_center,
                         D2D_RECT_F {
                             left: cx - 80.0,
                             top: area_r.top - 17.0,
@@ -1983,7 +2031,7 @@ impl AppUi {
                     draw_text(
                         rt,
                         &h_lbl,
-                        &self.fmt_small_center,
+                        &self.fmt_mono_center,
                         D2D_RECT_F {
                             left: h_anchor_x - 80.0,
                             top: cy - 8.0,
@@ -2003,7 +2051,7 @@ impl AppUi {
                 right: canvas_box.right,
                 bottom: sw_y + 22.0,
             };
-            draw_text(rt, &dim_hint, &self.fmt_small_right, dim_r, b_hint);
+            draw_text(rt, &dim_hint, &self.fmt_mono_right, dim_r, b_hint);
         }
 
         // Center alignment guides while dragging and snapped
@@ -2157,10 +2205,12 @@ impl AppUi {
                     b_hint,
                 );
             }
-            draw_text(
+            draw_text_tabular(
                 rt,
+                &self.dwrite_factory,
+                self.tnum_typography.as_ref(),
                 &txt,
-                &self.fmt_small_right,
+                &self.fmt_mono_right,
                 D2D_RECT_F {
                     left: box_r.left + 8.0 + label_w + 4.0,
                     top: box_r.top,
@@ -2424,11 +2474,10 @@ impl AppUi {
                         if del_hov {
                             draw_round_fill(rt, del_r, 4.0, b_hover);
                         }
-                        draw_text(
+                        draw_close_icon(
                             rt,
-                            "×",
-                            &self.fmt_small_center,
-                            del_r,
+                            (del_r.left + del_r.right) * 0.5,
+                            (del_r.top + del_r.bottom) * 0.5,
                             if del_hov { b_err } else { b_hint },
                         );
                         self.hits.push(HitRect {
@@ -2468,17 +2517,19 @@ impl AppUi {
                 if save_hov {
                     draw_round_fill(rt, save_r, 5.0, b_hover);
                 }
+                let save_brush = if save_hov { b_text } else { b_sec };
+                draw_plus_icon(rt, save_r.left + 12.0, py + item_h * 0.5, save_brush);
                 draw_text(
                     rt,
-                    "+  Save current as preset",
+                    "Save current as preset",
                     &self.fmt_small,
                     D2D_RECT_F {
-                        left: save_r.left + 8.0,
+                        left: save_r.left + 22.0,
                         top: save_r.top,
                         right: save_r.right - 8.0,
                         bottom: save_r.bottom,
                     },
-                    if save_hov { b_text } else { b_sec },
+                    save_brush,
                 );
                 self.hits.push(HitRect {
                     rect: save_r,
@@ -2548,6 +2599,7 @@ impl AppUi {
         b_surface: &ID2D1SolidColorBrush,
         b_hover: &ID2D1SolidColorBrush,
         b_border: &ID2D1SolidColorBrush,
+        b_hairline: &ID2D1SolidColorBrush,
         b_text: &ID2D1SolidColorBrush,
         b_sec: &ID2D1SolidColorBrush,
         b_hint: &ID2D1SolidColorBrush,
@@ -2651,7 +2703,8 @@ impl AppUi {
                 .filter_preview_active
                 .store(false, Ordering::Relaxed);
             self.render_plugins_browse(
-                rt, body, b_surface, b_hover, b_border, b_text, b_sec, b_hint, b_accent, b_err,
+                rt, body, b_surface, b_hover, b_border, b_hairline, b_text, b_sec, b_hint,
+                b_accent, b_err,
             );
             return;
         }
@@ -2680,32 +2733,32 @@ impl AppUi {
         let ac_h = if is_hidden("builtin:anti_chatter") {
             0.0
         } else if !ac.enabled {
-            56.0
+            40.0
         } else if ac.show_preview {
-            228.0
+            210.0
         } else {
-            148.0
+            130.0
         };
         let rs_h = if is_hidden("builtin:resampler") {
             0.0
         } else if !cfg.resampler.enabled {
-            56.0
+            40.0
         } else {
-            176.0
+            158.0
         };
         let rf_h = if is_hidden("builtin:radial_follow") {
             0.0
         } else if !cfg.radial_follow.enabled {
-            56.0
+            40.0
         } else {
-            146.0
+            128.0
         };
         let ov_h = if is_hidden("builtin:overlay") {
             0.0
         } else if !cfg.overlay.enabled {
-            56.0
+            40.0
         } else {
-            446.0
+            442.0
         };
         let ext_h: f32 = self
             .plugins_list
@@ -2808,18 +2861,18 @@ impl AppUi {
                 rt, body.left, body.right, y, b_surface, b_hover, b_border, b_text, b_sec, b_hint,
                 b_accent,
             );
-            y += self.input_settings_card_height(&cfg) + 12.0;
+            y += self.input_settings_card_height(&cfg) + 6.0;
         }
 
         if input_view {
         // Anti-Chatter plugin card
         if !is_hidden("builtin:anti_chatter") {
         let ac_card_h = if !ac.enabled {
-            46.0
+            34.0
         } else if ac.show_preview {
-            218.0
+            204.0
         } else {
-            138.0
+            124.0
         };
         let ac_card = D2D_RECT_F {
             left: list_clip.left,
@@ -2830,14 +2883,13 @@ impl AppUi {
         if ac_card.bottom >= list_clip.top && ac_card.top <= list_clip.bottom {
             self.plugin_card_rects
                 .push((ac_card, "builtin:anti_chatter".to_string()));
-            draw_round_fill(rt, ac_card, 8.0, b_surface);
-            draw_round_stroke(rt, ac_card, 8.0, b_border, 1.0);
+            draw_section_divider(rt, ac_card.left, ac_card.right, ac_card.top - 3.0, b_hairline);
 
             let tog_r = D2D_RECT_F {
-                left: ac_card.left + 14.0,
-                top: ac_card.top + 14.0,
-                right: ac_card.left + 46.0,
-                bottom: ac_card.top + 32.0,
+                left: ac_card.left,
+                top: ac_card.top + 8.0,
+                right: ac_card.left + 32.0,
+                bottom: ac_card.top + 26.0,
             };
             draw_toggle(rt, tog_r, ac.enabled, b_border, b_accent, b_surface);
             self.hits.push(HitRect {
@@ -2850,50 +2902,32 @@ impl AppUi {
                 "Anti-Chatter",
                 &self.fmt_body,
                 D2D_RECT_F {
-                    left: ac_card.left + 56.0,
-                    top: ac_card.top + 6.0,
+                    left: ac_card.left + 42.0,
+                    top: ac_card.top + 5.0,
                     right: ac_card.left + 200.0,
-                    bottom: ac_card.top + 26.0,
+                    bottom: ac_card.top + 29.0,
                 },
                 b_text,
-            );
-            let ac_sub = if ac.enabled {
-                let (s_ms, f_ms) = estimate_delays_ms(ac.min_cutoff, ac.beta);
-                format!("+{:.2} ms still · +{:.2} ms jump", s_ms, f_ms)
-            } else {
-                "Velocity-adaptive chatter filter".to_string()
-            };
-            draw_text(
-                rt,
-                &ac_sub,
-                &self.fmt_small,
-                D2D_RECT_F {
-                    left: ac_card.left + 56.0,
-                    top: ac_card.top + 24.0,
-                    right: ac_card.right - 14.0,
-                    bottom: ac_card.top + 42.0,
-                },
-                b_hint,
             );
 
             if ac.enabled {
                 let (still_ms, fast_ms) = estimate_delays_ms(ac.min_cutoff, ac.beta);
 
                 // Row 1: Chatter filter slider + still delay
-                let r1_y = ac_card.top + 48.0;
+                let r1_y = ac_card.top + 34.0;
                 draw_text(
                     rt,
                     "Chatter filter",
                     &self.fmt_small,
                     D2D_RECT_F {
-                        left: ac_card.left + 16.0,
+                        left: ac_card.left + 42.0,
                         top: r1_y,
-                        right: ac_card.left + 112.0,
+                        right: ac_card.left + 128.0,
                         bottom: r1_y + 22.0,
                     },
                     b_sec,
                 );
-                let tx = ac_card.left + 116.0;
+                let tx = ac_card.left + 132.0;
                 let tw = 190.0_f32.min((ac_card.right - 200.0 - tx).max(90.0));
                 let tr1 = D2D_RECT_F {
                     left: tx,
@@ -2912,8 +2946,8 @@ impl AppUi {
                 });
                 draw_text(
                     rt,
-                    &format!("{:.1} Hz  (+{:.2} ms still)", ac.min_cutoff, still_ms),
-                    &self.fmt_small,
+                    &format!("{:.1} Hz  +{:.2} ms", ac.min_cutoff, still_ms),
+                    &self.fmt_mono,
                     D2D_RECT_F {
                         left: tx + tw + 10.0,
                         top: r1_y,
@@ -2924,15 +2958,15 @@ impl AppUi {
                 );
 
                 // Row 2: Snap speed slider + fast jump delay
-                let r2_y = ac_card.top + 76.0;
+                let r2_y = ac_card.top + 60.0;
                 draw_text(
                     rt,
                     "Snap speed",
                     &self.fmt_small,
                     D2D_RECT_F {
-                        left: ac_card.left + 16.0,
+                        left: ac_card.left + 42.0,
                         top: r2_y,
-                        right: ac_card.left + 112.0,
+                        right: ac_card.left + 128.0,
                         bottom: r2_y + 22.0,
                     },
                     b_sec,
@@ -2954,8 +2988,8 @@ impl AppUi {
                 });
                 draw_text(
                     rt,
-                    &format!("{:.2}  (+{:.2} ms jump)", ac.beta, fast_ms),
-                    &self.fmt_small,
+                    &format!("{:.2}  +{:.2} ms", ac.beta, fast_ms),
+                    &self.fmt_mono,
                     D2D_RECT_F {
                         left: tx + tw + 10.0,
                         top: r2_y,
@@ -2966,7 +3000,7 @@ impl AppUi {
                 );
 
                 // Auto-Calibrate and Preview buttons
-                let r3_y = ac_card.top + 104.0;
+                let r3_y = ac_card.top + 88.0;
                 let cal_phase = self.state.cal_phase.load(Ordering::Relaxed);
                 let cal_lbl = if cal_active {
                     match cal_phase {
@@ -3012,10 +3046,10 @@ impl AppUi {
                 // Scrolling waveform preview: raw (grey) vs filtered (selected color)
                 if ac.show_preview {
                     let pv_r = D2D_RECT_F {
-                        left: ac_card.left + 16.0,
-                        top: ac_card.top + 136.0,
-                        right: ac_card.right - 16.0,
-                        bottom: ac_card.bottom - 10.0,
+                        left: ac_card.left + 42.0,
+                        top: ac_card.top + 120.0,
+                        right: ac_card.right - 12.0,
+                        bottom: ac_card.bottom - 8.0,
                     };
                     draw_round_stroke(rt, pv_r, 6.0, b_border, 1.0);
                     let samples: Vec<(f32, f32)> =
@@ -3081,7 +3115,7 @@ impl AppUi {
                         draw_text(
                             rt,
                             &format!(
-                                "Raw (grey) vs Filtered ({})  ·  Chatter -{:.0}%",
+                                "Raw (grey) vs Filtered ({})   Chatter -{:.0}%",
                                 color_name, reduction
                             ),
                             &self.fmt_small,
@@ -3109,7 +3143,7 @@ impl AppUi {
                 }
             }
         }
-        y += ac_card_h + 10.0;
+        y += ac_card_h + 6.0;
         }
 
         // Temporal Resampler plugin card
@@ -3141,7 +3175,7 @@ impl AppUi {
             rs.auto_bypass,
         );
 
-        let rs_card_h = if !rs.enabled { 46.0 } else { 166.0 };
+        let rs_card_h = if !rs.enabled { 34.0 } else { 152.0 };
         let rs_card = D2D_RECT_F {
             left: list_clip.left,
             top: y,
@@ -3151,14 +3185,13 @@ impl AppUi {
         if rs_card.bottom >= list_clip.top && rs_card.top <= list_clip.bottom {
             self.plugin_card_rects
                 .push((rs_card, "builtin:resampler".to_string()));
-            draw_round_fill(rt, rs_card, 8.0, b_surface);
-            draw_round_stroke(rt, rs_card, 8.0, b_border, 1.0);
+            draw_section_divider(rt, rs_card.left, rs_card.right, rs_card.top - 3.0, b_hairline);
 
             let tog_r = D2D_RECT_F {
-                left: rs_card.left + 14.0,
-                top: rs_card.top + 14.0,
-                right: rs_card.left + 46.0,
-                bottom: rs_card.top + 32.0,
+                left: rs_card.left,
+                top: rs_card.top + 8.0,
+                right: rs_card.left + 32.0,
+                bottom: rs_card.top + 26.0,
             };
             draw_toggle(rt, tog_r, rs.enabled, b_border, b_accent, b_surface);
             self.hits.push(HitRect {
@@ -3171,42 +3204,39 @@ impl AppUi {
                 "Temporal Resampler",
                 &self.fmt_body,
                 D2D_RECT_F {
-                    left: rs_card.left + 56.0,
-                    top: rs_card.top + 6.0,
-                    right: rs_card.left + 260.0,
-                    bottom: rs_card.top + 26.0,
+                    left: rs_card.left + 42.0,
+                    top: rs_card.top + 5.0,
+                    right: rs_card.left + 200.0,
+                    bottom: rs_card.top + 29.0,
                 },
                 b_text,
             );
-            let rs_sub = if !rs.enabled {
-                "Resamples tablet input to match monitor refresh rate".to_string()
-            } else if rs_est.bypassed {
-                format!(
-                    "Bypassed (+0.00 ms · {:.0}Hz >= {}Hz)",
-                    disp_in_hz, eff_target_hz
-                )
-            } else {
-                format!(
-                    "+{:.2} ms total ({:.0}Hz -> {}Hz)",
-                    rs_est.total_ms, disp_in_hz, eff_target_hz
-                )
-            };
-            draw_text(
-                rt,
-                &rs_sub,
-                &self.fmt_small,
-                D2D_RECT_F {
-                    left: rs_card.left + 56.0,
-                    top: rs_card.top + 24.0,
-                    right: rs_card.right - 14.0,
-                    bottom: rs_card.top + 42.0,
-                },
-                b_hint,
-            );
+            if rs.enabled {
+                let rs_sub = if rs_est.bypassed {
+                    format!("Bypassed ({:.0}Hz >= {}Hz)", disp_in_hz, eff_target_hz)
+                } else {
+                    format!(
+                        "+{:.2} ms ({:.0}Hz -> {}Hz)",
+                        rs_est.total_ms, disp_in_hz, eff_target_hz
+                    )
+                };
+                draw_text(
+                    rt,
+                    &rs_sub,
+                    &self.fmt_mono,
+                    D2D_RECT_F {
+                        left: rs_card.left + 190.0,
+                        top: rs_card.top + 5.0,
+                        right: rs_card.right - 12.0,
+                        bottom: rs_card.top + 29.0,
+                    },
+                    b_hint,
+                );
+            }
 
             if rs.enabled {
                 // Row 1: Target Hz selector pills + base interpolation delay
-                let r1_y = rs_card.top + 48.0;
+                let r1_y = rs_card.top + 34.0;
                 draw_text(
                     rt,
                     "Target Hz",
@@ -3270,7 +3300,7 @@ impl AppUi {
                 }
 
                 // Row 2: Jitter buffer slider + delay readout
-                let r2_y = rs_card.top + 78.0;
+                let r2_y = rs_card.top + 64.0;
                 draw_text(
                     rt,
                     "Jitter buffer",
@@ -3317,7 +3347,7 @@ impl AppUi {
                 );
 
                 // Row 3: Clamped hybrid prediction slider + saved delay readout
-                let r3_y = rs_card.top + 106.0;
+                let r3_y = rs_card.top + 92.0;
                 draw_text(
                     rt,
                     "Prediction",
@@ -3348,7 +3378,7 @@ impl AppUi {
                 draw_text(
                     rt,
                     &format!(
-                        "{:.0}%  (-{:.2} ms saved · +{:.2} ms net)",
+                        "{:.0}%  (-{:.2} ms saved, +{:.2} ms net)",
                         rs.prediction * 100.0,
                         rs_est.pred_saved_ms,
                         rs_est.total_ms
@@ -3364,7 +3394,7 @@ impl AppUi {
                 );
 
                 // Row 4: Auto-bypass toggle (+0.00 ms when tablet already >= target Hz)
-                let r4_y = rs_card.top + 135.0;
+                let r4_y = rs_card.top + 121.0;
                 let ab_tog = D2D_RECT_F {
                     left: rs_card.left + 16.0,
                     top: r4_y + 1.0,
@@ -3390,13 +3420,13 @@ impl AppUi {
                 );
             }
         }
-        y += rs_card_h + 10.0;
+        y += rs_card_h + 6.0;
         }
 
         // Radial Follow Smoothing plugin card
         if !is_hidden("builtin:radial_follow") {
             let rf = &cfg.radial_follow;
-            let rf_card_h = if !rf.enabled { 46.0 } else { 136.0 };
+            let rf_card_h = if !rf.enabled { 34.0 } else { 122.0 };
             let rf_card = D2D_RECT_F {
                 left: list_clip.left,
                 top: y,
@@ -3406,14 +3436,13 @@ impl AppUi {
             if rf_card.bottom >= list_clip.top && rf_card.top <= list_clip.bottom {
                 self.plugin_card_rects
                     .push((rf_card, "builtin:radial_follow".to_string()));
-                draw_round_fill(rt, rf_card, 8.0, b_surface);
-                draw_round_stroke(rt, rf_card, 8.0, b_border, 1.0);
+                draw_section_divider(rt, rf_card.left, rf_card.right, rf_card.top - 3.0, b_hairline);
 
                 let tog_r = D2D_RECT_F {
-                    left: rf_card.left + 14.0,
-                    top: rf_card.top + 14.0,
-                    right: rf_card.left + 46.0,
-                    bottom: rf_card.top + 32.0,
+                    left: rf_card.left,
+                    top: rf_card.top + 8.0,
+                    right: rf_card.left + 32.0,
+                    bottom: rf_card.top + 26.0,
                 };
                 draw_toggle(rt, tog_r, rf.enabled, b_border, b_accent, b_surface);
                 self.hits.push(HitRect {
@@ -3426,34 +3455,14 @@ impl AppUi {
                     "Radial Follow",
                     &self.fmt_body,
                     D2D_RECT_F {
-                        left: rf_card.left + 56.0,
-                        top: rf_card.top + 6.0,
+                        left: rf_card.left + 42.0,
+                        top: rf_card.top + 5.0,
                         right: rf_card.left + 260.0,
-                        bottom: rf_card.top + 26.0,
+                        bottom: rf_card.top + 29.0,
                     },
                     b_text,
                 );
                 let rf_ms = estimate_radial_follow_delay_ms(rf.smoothing);
-                let rf_sub = if rf.enabled {
-                    format!(
-                        "{:.1}-{:.1} mm leash · +{:.2} ms ring · +0.00 ms fast snap",
-                        rf.inner_radius_mm, rf.outer_radius_mm, rf_ms
-                    )
-                } else {
-                    "Smooths small movements without slowing fast jumps".to_string()
-                };
-                draw_text(
-                    rt,
-                    &rf_sub,
-                    &self.fmt_small,
-                    D2D_RECT_F {
-                        left: rf_card.left + 56.0,
-                        top: rf_card.top + 24.0,
-                        right: rf_card.right - 14.0,
-                        bottom: rf_card.top + 42.0,
-                    },
-                    b_hint,
-                );
 
                 if rf.enabled {
                     let tx = rf_card.left + 116.0;
@@ -3479,7 +3488,7 @@ impl AppUi {
                         ),
                     ];
                     for (idx, (kind, lbl, frac, val_txt)) in rows.into_iter().enumerate() {
-                        let ry = rf_card.top + 48.0 + idx as f32 * 28.0;
+                        let ry = rf_card.top + 34.0 + idx as f32 * 28.0;
                         draw_text(
                             rt,
                             lbl,
@@ -3528,7 +3537,7 @@ impl AppUi {
         // Built-in OBS Tablet Overlay card
         if !is_hidden("builtin:overlay") {
             let ov = &cfg.overlay;
-            let ov_card_h = if !ov.enabled { 46.0 } else { 436.0 };
+            let ov_card_h = if !ov.enabled { 34.0 } else { 436.0 };
             let ov_card = D2D_RECT_F {
                 left: list_clip.left,
                 top: y,
@@ -3538,14 +3547,13 @@ impl AppUi {
             if ov_card.bottom >= list_clip.top && ov_card.top <= list_clip.bottom {
                 self.plugin_card_rects
                     .push((ov_card, "builtin:overlay".to_string()));
-                draw_round_fill(rt, ov_card, 8.0, b_surface);
-                draw_round_stroke(rt, ov_card, 8.0, b_border, 1.0);
+                draw_section_divider(rt, ov_card.left, ov_card.right, ov_card.top - 3.0, b_hairline);
 
                 let tog_r = D2D_RECT_F {
-                    left: ov_card.left + 14.0,
-                    top: ov_card.top + 14.0,
-                    right: ov_card.left + 46.0,
-                    bottom: ov_card.top + 32.0,
+                    left: ov_card.left,
+                    top: ov_card.top + 8.0,
+                    right: ov_card.left + 32.0,
+                    bottom: ov_card.top + 26.0,
                 };
                 draw_toggle(rt, tog_r, ov.enabled, b_border, b_accent, b_surface);
                 self.hits.push(HitRect {
@@ -3558,10 +3566,10 @@ impl AppUi {
                     "Tablet Overlay",
                     &self.fmt_body,
                     D2D_RECT_F {
-                        left: ov_card.left + 56.0,
-                        top: ov_card.top + 6.0,
+                        left: ov_card.left + 42.0,
+                        top: ov_card.top + 5.0,
                         right: ov_card.left + 220.0,
-                        bottom: ov_card.top + 26.0,
+                        bottom: ov_card.top + 29.0,
                     },
                     b_text,
                 );
@@ -3576,26 +3584,24 @@ impl AppUi {
                 };
                 let obs_w = 360u32;
                 let obs_h = ((obs_w as f32) / (src_w / src_h).max(0.1)).round().max(1.0) as u32;
-                let ov_sub = if ov.enabled {
-                        format!(
-                            "http://localhost:{}/  ·  OBS {}×{} px",
-                            ov.port, obs_w, obs_h
-                        )
-                } else {
-                    "Live tablet input overlay for OBS".to_string()
-                };
-                draw_text(
-                    rt,
-                    &ov_sub,
-                    &self.fmt_small,
-                    D2D_RECT_F {
-                        left: ov_card.left + 56.0,
-                        top: ov_card.top + 24.0,
-                        right: ov_card.right - 168.0,
-                        bottom: ov_card.top + 42.0,
-                    },
-                    b_hint,
-                );
+                if ov.enabled {
+                    let ov_sub = format!(
+                        "http://localhost:{}/   OBS {}×{} px",
+                        ov.port, obs_w, obs_h
+                    );
+                    draw_text(
+                        rt,
+                        &ov_sub,
+                        &self.fmt_mono,
+                        D2D_RECT_F {
+                            left: ov_card.left + 42.0,
+                            top: ov_card.top + 26.0,
+                            right: ov_card.right - 168.0,
+                            bottom: ov_card.top + 44.0,
+                        },
+                        b_hint,
+                    );
+                }
 
                 if ov.enabled {
                     let copied = self
@@ -4212,8 +4218,7 @@ impl AppUi {
 
             if card.bottom >= body.top + 38.0 && card.top <= body.bottom {
                     self.plugin_card_rects.push((card, plug.type_name.clone()));
-                draw_round_fill(rt, card, 8.0, b_surface);
-                draw_round_stroke(rt, card, 8.0, b_border, 1.0);
+                draw_section_divider(rt, card.left, card.right, card.top - 3.0, b_hairline);
 
                 // Toggle switch directly on the left of the plugin name
                 let tog_r = D2D_RECT_F {
@@ -4528,6 +4533,7 @@ impl AppUi {
         b_surface: &ID2D1SolidColorBrush,
         b_hover: &ID2D1SolidColorBrush,
         b_border: &ID2D1SolidColorBrush,
+        b_hairline: &ID2D1SolidColorBrush,
         b_text: &ID2D1SolidColorBrush,
         b_sec: &ID2D1SolidColorBrush,
         b_hint: &ID2D1SolidColorBrush,
@@ -4847,10 +4853,9 @@ impl AppUi {
                     bottom: y + card_h,
                 };
                 if card.bottom >= list_clip.top && card.top <= list_clip.bottom {
-                    draw_round_fill(rt, card, 6.0, b_surface);
-                    draw_round_stroke(rt, card, 6.0, b_border, 1.0);
+                    draw_section_divider(rt, card.left, card.right, card.top - 2.0, b_hairline);
 
-                    let title_line = format!("{}  ·  {}  v{}", p.name, p.owner, p.version);
+                    let title_line = format!("{}  by {}  v{}", p.name, p.owner, p.version);
                     draw_text(
                         rt,
                         &title_line,
@@ -4981,7 +4986,7 @@ impl AppUi {
     }
 
     fn input_settings_card_height(&self, cfg: &UserConfig) -> f32 {
-        168.0
+        134.0
             + if cfg.enable_tip_click { 30.0 } else { 0.0 }
             + if cfg.spike_guard.enabled { 58.0 } else { 0.0 }
             + if cfg.drop_rescue.enabled { 28.0 } else { 0.0 }
@@ -5011,27 +5016,12 @@ impl AppUi {
             right,
             bottom: top + self.input_settings_card_height(&cfg),
         };
-        draw_round_fill(rt, in_card, 8.0, b_surface);
-        draw_round_stroke(rt, in_card, 8.0, b_border, 1.0);
-
-        draw_text(
-            rt,
-            "Input",
-            &self.fmt_heading,
-            D2D_RECT_F {
-                left: in_card.left + 16.0,
-                top: in_card.top + 10.0,
-                right: in_card.right - 16.0,
-                bottom: in_card.top + 30.0,
-            },
-            b_text,
-        );
 
         self.draw_setting_toggle_row(
             rt,
-            in_card.left + 16.0,
-            in_card.right - 16.0,
-            in_card.top + 38.0,
+            in_card.left,
+            in_card.right,
+            in_card.top + 6.0,
             "Pen tip click",
             cfg.enable_tip_click,
             HitAction::ToggleTipClick,
@@ -5041,21 +5031,21 @@ impl AppUi {
             b_surface,
         );
 
-        let mut in_y = in_card.top + 68.0;
+        let mut in_y = in_card.top + 36.0;
         if cfg.enable_tip_click {
         draw_text(
             rt,
                 "Tip threshold",
-            &self.fmt_body,
+            &self.fmt_small,
             D2D_RECT_F {
-                    left: in_card.left + 16.0,
+                    left: in_card.left + 42.0,
                     top: in_y,
-                    right: in_card.left + 112.0,
+                    right: in_card.left + 128.0,
                     bottom: in_y + 24.0,
             },
-            b_sec,
+            b_hint,
         );
-            let track_x = in_card.left + 116.0;
+            let track_x = in_card.left + 132.0;
             let track_w = 190.0_f32.min((in_card.right - 84.0 - track_x).max(80.0));
             let track_r = D2D_RECT_F {
                 left: track_x,
@@ -5072,7 +5062,7 @@ impl AppUi {
             draw_text(
             rt,
                 &format!("{:.0}%", cfg.tip_threshold * 100.0),
-                &self.fmt_small,
+                &self.fmt_mono,
                 D2D_RECT_F {
                     left: track_x + track_w + 10.0,
                     top: in_y,
@@ -5086,8 +5076,8 @@ impl AppUi {
 
         self.draw_setting_toggle_row(
             rt,
-            in_card.left + 16.0,
-            in_card.right - 16.0,
+            in_card.left,
+            in_card.right,
             in_y,
             "Pen buttons",
             !cfg.disable_pen_buttons,
@@ -5099,18 +5089,16 @@ impl AppUi {
         );
         in_y += 30.0;
 
-        let sg_lbl = if sg.enabled {
-            format!(
-                "Proximity Glitch Filter  (+0.00 ms · {} blocked)",
-                self.state.spikes_blocked.load(Ordering::Relaxed)
-            )
+        let blocked = self.state.spikes_blocked.load(Ordering::Relaxed);
+        let sg_lbl = if sg.enabled && blocked > 0 {
+            format!("Proximity Glitch Filter  ({blocked} blocked)")
         } else {
             "Proximity Glitch Filter".to_string()
         };
         self.draw_setting_toggle_row(
             rt,
-            in_card.left + 16.0,
-            in_card.right - 16.0,
+            in_card.left,
+            in_card.right,
             in_y,
             &sg_lbl,
             sg.enabled,
@@ -5127,14 +5115,14 @@ impl AppUi {
                 "Entry skip",
                 &self.fmt_small,
                 D2D_RECT_F {
-                    left: in_card.left + 32.0,
+                    left: in_card.left + 42.0,
                     top: in_y + 2.0,
-                    right: in_card.left + 112.0,
+                    right: in_card.left + 128.0,
                     bottom: in_y + 22.0,
                 },
                 b_hint,
             );
-            let mut px = in_card.left + 116.0;
+            let mut px = in_card.left + 132.0;
             for n in 0u8..=4u8 {
                 let lbl = format!("{}", n);
                 px = self.draw_pill_button(
@@ -5172,14 +5160,14 @@ impl AppUi {
                 "Max jump",
                 &self.fmt_small,
                 D2D_RECT_F {
-                    left: in_card.left + 32.0,
+                    left: in_card.left + 42.0,
                     top: in_y,
-                    right: in_card.left + 112.0,
+                    right: in_card.left + 128.0,
                     bottom: in_y + 22.0,
                 },
                 b_hint,
             );
-            let tx = in_card.left + 116.0;
+            let tx = in_card.left + 132.0;
             let tw = 190.0_f32.min((in_card.right - 170.0 - tx).max(80.0));
             let tr = D2D_RECT_F {
                 left: tx,
@@ -5198,8 +5186,8 @@ impl AppUi {
             });
             draw_text(
                 rt,
-                &format!("{:.0} mm/ms (+0.00 ms)", sg.max_jump_mm),
-                &self.fmt_small,
+                &format!("{:.0} mm/ms", sg.max_jump_mm),
+                &self.fmt_mono,
                 D2D_RECT_F {
                     left: tx + tw + 10.0,
                     top: in_y,
@@ -5211,18 +5199,16 @@ impl AppUi {
             in_y += 30.0;
         }
 
-        let dr_lbl = if dr.enabled {
-            format!(
-                "Packet Loss Compensation  (+0.00 ms · {} filled)",
-                self.state.gaps_filled.load(Ordering::Relaxed)
-            )
+        let filled = self.state.gaps_filled.load(Ordering::Relaxed);
+        let dr_lbl = if dr.enabled && filled > 0 {
+            format!("Packet Loss Compensation  ({filled} filled)")
         } else {
             "Packet Loss Compensation".to_string()
         };
         self.draw_setting_toggle_row(
             rt,
-            in_card.left + 16.0,
-            in_card.right - 16.0,
+            in_card.left,
+            in_card.right,
             in_y,
             &dr_lbl,
             dr.enabled,
@@ -5239,14 +5225,14 @@ impl AppUi {
                 "Trigger gap",
                 &self.fmt_small,
                 D2D_RECT_F {
-                    left: in_card.left + 32.0,
+                    left: in_card.left + 42.0,
                     top: in_y,
-                    right: in_card.left + 112.0,
+                    right: in_card.left + 128.0,
                     bottom: in_y + 22.0,
                 },
                 b_hint,
             );
-            let tx = in_card.left + 116.0;
+            let tx = in_card.left + 132.0;
             let tw = 190.0_f32.min((in_card.right - 170.0 - tx).max(80.0));
             let tr = D2D_RECT_F {
                 left: tx,
@@ -5265,8 +5251,8 @@ impl AppUi {
             });
             draw_text(
                 rt,
-                &format!("{:.1} ms (+0.00 ms)", dr.trigger_ms),
-                &self.fmt_small,
+                &format!("{:.1} ms", dr.trigger_ms),
+                &self.fmt_mono,
                 D2D_RECT_F {
                     left: tx + tw + 10.0,
                     top: in_y,
@@ -5288,6 +5274,7 @@ impl AppUi {
         b_surface: &ID2D1SolidColorBrush,
         b_hover: &ID2D1SolidColorBrush,
         b_border: &ID2D1SolidColorBrush,
+        b_hairline: &ID2D1SolidColorBrush,
         b_text: &ID2D1SolidColorBrush,
         b_sec: &ID2D1SolidColorBrush,
         b_hint: &ID2D1SolidColorBrush,
@@ -5295,7 +5282,7 @@ impl AppUi {
         b_err: &ID2D1SolidColorBrush,
     ) {
         let cfg = self.state.config.read().clone();
-        let content_h = 112.0 + 12.0 + 194.0 + 12.0 + 96.0 + 12.0 + 166.0;
+        let content_h = 144.0 + 12.0 + 194.0 + 12.0 + 96.0 + 12.0 + 166.0;
         let view_h = (body.bottom - body.top).max(1.0);
         let max_scroll = (content_h - view_h).max(0.0);
         self.settings_scroll_max = max_scroll;
@@ -5309,15 +5296,13 @@ impl AppUi {
             );
         }
 
-        // Card 1: Appearance (Theme + Color swatches)
+        // Section 1: Appearance (Theme + Color swatches)
         let app_card = D2D_RECT_F {
             left: body.left,
             top: y,
             right: body.right,
-            bottom: y + 112.0,
+            bottom: y + 144.0,
         };
-        draw_round_fill(rt, app_card, 8.0, b_surface);
-        draw_round_stroke(rt, app_card, 8.0, b_border, 1.0);
 
         draw_text(
             rt,
@@ -5543,17 +5528,75 @@ impl AppUi {
             );
         }
 
+        draw_text(
+            rt,
+            "Zoom",
+            &self.fmt_body,
+            D2D_RECT_F {
+                left: app_card.left + 16.0,
+                top: app_card.top + 110.0,
+                right: app_card.left + 84.0,
+                bottom: app_card.top + 134.0,
+            },
+            b_sec,
+        );
+        let zx1 = self.draw_pill_button(
+            rt,
+            app_card.left + 84.0,
+            app_card.top + 110.0,
+            28.0,
+            24.0,
+            "-",
+            false,
+            HitAction::StepZoom(-1),
+            b_hover,
+            b_border,
+            b_accent,
+            b_text,
+            b_sec,
+        );
+        let zoom_lbl = format!("{:.0}%", cfg.ui_zoom * 100.0);
+        let zx2 = self.draw_pill_button(
+            rt,
+            zx1 + 5.0,
+            app_card.top + 110.0,
+            52.0,
+            24.0,
+            &zoom_lbl,
+            false,
+            HitAction::StepZoom(0),
+            b_hover,
+            b_border,
+            b_accent,
+            b_text,
+            b_sec,
+        );
+        let _ = self.draw_pill_button(
+            rt,
+            zx2 + 5.0,
+            app_card.top + 110.0,
+            28.0,
+            24.0,
+            "+",
+            false,
+            HitAction::StepZoom(1),
+            b_hover,
+            b_border,
+            b_accent,
+            b_text,
+            b_sec,
+        );
+
         y = app_card.bottom + 12.0;
 
-        // Card 2: Area Preview (clearly separated from global Theme/Color)
+        // Section 2: Area Preview (flat hairline divider)
         let prev_card = D2D_RECT_F {
             left: body.left,
             top: y,
             right: body.right,
             bottom: y + 194.0,
-            };
-        draw_round_fill(rt, prev_card, 8.0, b_surface);
-        draw_round_stroke(rt, prev_card, 8.0, b_border, 1.0);
+        };
+        draw_section_divider(rt, prev_card.left, prev_card.right, prev_card.top - 6.0, b_hairline);
 
             draw_text(
                 rt,
@@ -5636,15 +5679,14 @@ impl AppUi {
 
         y = prev_card.bottom + 12.0;
 
-        // Card 3: Main monitor
+        // Section 3: Main monitor
         let mon_card = D2D_RECT_F {
             left: body.left,
             top: y,
             right: body.right,
             bottom: y + 96.0,
-            };
-        draw_round_fill(rt, mon_card, 8.0, b_surface);
-        draw_round_stroke(rt, mon_card, 8.0, b_border, 1.0);
+        };
+        draw_section_divider(rt, mon_card.left, mon_card.right, mon_card.top - 6.0, b_hairline);
 
         draw_text(
             rt,
@@ -5721,7 +5763,7 @@ impl AppUi {
                 draw_text(
                     rt,
                     &format!(
-                        "Display {} · {}×{} · {}Hz",
+                        "Display {}   {}×{}   {}Hz",
                         pm.index + 1,
                         pm.width,
                         pm.height,
@@ -5758,15 +5800,14 @@ impl AppUi {
 
         y = mon_card.bottom + 12.0;
 
-        // Card 3: System
+        // Section 4: System
         let sys_card = D2D_RECT_F {
             left: body.left,
             top: y,
             right: body.right,
             bottom: y + 166.0,
         };
-        draw_round_fill(rt, sys_card, 8.0, b_surface);
-        draw_round_stroke(rt, sys_card, 8.0, b_border, 1.0);
+        draw_section_divider(rt, sys_card.left, sys_card.right, sys_card.top - 6.0, b_hairline);
 
         draw_text(
             rt,
@@ -5840,7 +5881,7 @@ impl AppUi {
                 "Check updates".to_string(),
                 false,
                 HitAction::CheckForUpdates,
-                format!("v{} · Up to date", CURRENT_VERSION),
+                format!("v{}  Up to date", CURRENT_VERSION),
             ),
             UpdateStatus::Available(info) => (
                 format!("Install v{}", info.version),
@@ -5943,6 +5984,7 @@ impl AppUi {
         b_surface: &ID2D1SolidColorBrush,
         b_hover: &ID2D1SolidColorBrush,
         b_border: &ID2D1SolidColorBrush,
+        b_hairline: &ID2D1SolidColorBrush,
         b_text: &ID2D1SolidColorBrush,
         b_sec: &ID2D1SolidColorBrush,
         b_hint: &ID2D1SolidColorBrush,
@@ -5965,7 +6007,7 @@ impl AppUi {
         self.diag_scroll_y = self.diag_scroll_y.clamp(0.0, self.diag_scroll_max);
         let mut y = body.top - self.diag_scroll_y;
 
-        // Card 1: System Latency Check
+        // Section 1: System Latency Check
         let items = self.latency_report.items.clone();
         let lat_h = 46.0 + items.len() as f32 * 26.0 + 8.0;
         let lat_card = D2D_RECT_F {
@@ -5974,8 +6016,6 @@ impl AppUi {
             right: body.right,
             bottom: y + lat_h,
         };
-        draw_round_fill(rt, lat_card, 8.0, b_surface);
-        draw_round_stroke(rt, lat_card, 8.0, b_border, 1.0);
 
         draw_text(
             rt,
@@ -6082,8 +6122,7 @@ impl AppUi {
             right: body.right,
             bottom: y + diag_h,
         };
-        draw_round_fill(rt, diag_card, 8.0, b_surface);
-        draw_round_stroke(rt, diag_card, 8.0, b_border, 1.0);
+        draw_section_divider(rt, diag_card.left, diag_card.right, diag_card.top - 6.0, b_hairline);
 
         draw_text(
             rt,
@@ -6174,16 +6213,18 @@ impl AppUi {
             let snap = self.state.stability.lock().clone();
             let stats_str = if snap.total_samples > 0 {
                 format!(
-                    "Avg {:.2} ms  ·  Min {:.2} ms  ·  p99 {:.2} ms  ·  Drops: {}  (Pen input paused - use mouse to Stop)",
+                    "Avg {:.2} ms   Min {:.2} ms   p99 {:.2} ms   Drops: {}   (Pen input paused - use mouse to Stop)",
                     snap.avg_ms, snap.min_ms, snap.p99_ms, snap.drops
                 )
             } else {
                 "Pen input paused - sweep pen across your tablet (use mouse to Stop)".to_string()
             };
-            draw_text(
+            draw_text_tabular(
                 rt,
+                &self.dwrite_factory,
+                self.tnum_typography.as_ref(),
                 &stats_str,
-                &self.fmt_small,
+                &self.fmt_mono,
                 D2D_RECT_F {
                     left: diag_card.left + 16.0,
                     top: dy,
@@ -6559,8 +6600,7 @@ impl AppUi {
             right: body.right,
             bottom: y + 48.0 + log_rows_h + 8.0,
         };
-        draw_round_fill(rt, log_card, 8.0, b_surface);
-        draw_round_stroke(rt, log_card, 8.0, b_border, 1.0);
+        draw_section_divider(rt, log_card.left, log_card.right, log_card.top - 6.0, b_hairline);
 
         let log_title = if dlog.total_drops > 0 {
             format!("Input Error Log ({})", dlog.total_drops)
@@ -6673,17 +6713,17 @@ impl AppUi {
                     }
                     let line = if s.count >= 4 {
                         format!(
-                            "Spot ({:.0}, {:.0} mm)  ·  {} drops  ·  max {:.1} ms (normal {:.1} ms)",
+                            "Spot ({:.0}, {:.0} mm)   {} drops   max {:.1} ms (normal {:.1} ms)",
                             s.x_mm, s.y_mm, s.count, s.max_dt_ms, s.baseline_ms
                         )
                     } else if s.count > 1 {
                         format!(
-                            "Spot ({:.0}, {:.0} mm)  ·  {} drops  ·  max {:.1} ms",
+                            "Spot ({:.0}, {:.0} mm)   {} drops   max {:.1} ms",
                             s.x_mm, s.y_mm, s.count, s.max_dt_ms
                         )
                     } else {
                         format!(
-                            "Isolated drop at ({:.0}, {:.0} mm)  ·  {:.1} ms",
+                            "Isolated drop at ({:.0}, {:.0} mm)   {:.1} ms",
                             s.x_mm, s.y_mm, s.max_dt_ms
                         )
                     };
@@ -6721,8 +6761,7 @@ impl AppUi {
             right: body.right,
             bottom: y + 48.0 + ev_rows_h + 8.0,
         };
-        draw_round_fill(rt, ev_card, 8.0, b_surface);
-        draw_round_stroke(rt, ev_card, 8.0, b_border, 1.0);
+        draw_section_divider(rt, ev_card.left, ev_card.right, ev_card.top - 6.0, b_hairline);
 
         draw_text(
             rt,
@@ -7646,6 +7685,36 @@ impl AppUi {
         self.state.save_config();
     }
 
+    fn set_ui_zoom(&mut self, next_zoom: f32) {
+        let z = ((next_zoom * 20.0).round() / 20.0).clamp(0.75, 1.50);
+        self.state.config.write().ui_zoom = z;
+        self.state.save_config();
+        let sys_dpi = unsafe { GetDpiForWindow(self.hwnd).max(96) as f32 };
+        self.dpi = sys_dpi * z;
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        self.width = ((rc.right - rc.left).max(1) as f32 * 96.0 / self.dpi).max(1.0);
+        self.height = ((rc.bottom - rc.top).max(1) as f32 * 96.0 / self.dpi).max(1.0);
+        if let Some(rt) = &self.rt {
+            unsafe {
+                rt.SetDpi(self.dpi, self.dpi);
+            }
+        }
+        self.render();
+    }
+
+    fn step_ui_zoom(&mut self, dir: i8) {
+        if dir == 0 {
+            self.set_ui_zoom(1.0);
+            return;
+        }
+        let cur = self.state.config.read().ui_zoom;
+        let next = if dir > 0 { cur + 0.10 } else { cur - 0.10 };
+        self.set_ui_zoom(next);
+    }
+
     fn snap_display_to_monitor(&mut self, mon_idx: i32) {
         self.push_undo();
         let vd = crate::input::get_virtual_desktop();
@@ -7672,37 +7741,38 @@ impl AppUi {
     }
 
     fn on_lbutton_dblclk(&mut self, x: f32, y: f32) {
-        if self.tab != Tab::Area || self.area_view != AreaView::Display {
-            return;
-        }
-        let Some(g) = self.canvas_geom else {
-            return;
-        };
-        if !pt_in_rect(x, y, g.canvas_box) {
-            return;
-        }
-        let vd = crate::input::get_virtual_desktop();
-        let mons = self.state.monitors.read().clone();
-        let (hide_non_main, main_idx) = {
-            let c = self.state.config.read();
-            (
-                c.hide_non_main_monitors,
-                resolve_main_monitor_index(&c, &mons, vd),
-            )
-        };
-        for m in &mons {
-            if hide_non_main && m.index != main_idx {
-                continue;
+        if self.tab == Tab::Area && self.area_view == AreaView::Display {
+            if let Some(g) = self.canvas_geom {
+                if pt_in_rect(x, y, g.canvas_box) {
+                    let vd = crate::input::get_virtual_desktop();
+                    let mons = self.state.monitors.read().clone();
+                    let (hide_non_main, main_idx) = {
+                        let c = self.state.config.read();
+                        (
+                            c.hide_non_main_monitors,
+                            resolve_main_monitor_index(&c, &mons, vd),
+                        )
+                    };
+                    for m in &mons {
+                        if hide_non_main && m.index != main_idx {
+                            continue;
+                        }
+                        let mx = g.tablet_rect.left
+                            + ((m.left - vd.left) as f32 - g.origin_x) * g.scale;
+                        let my = g.tablet_rect.top
+                            + ((m.top - vd.top) as f32 - g.origin_y) * g.scale;
+                        let mw = m.width as f32 * g.scale;
+                        let mh = m.height as f32 * g.scale;
+                        if x >= mx && x <= mx + mw && y >= my && y <= my + mh {
+                            self.snap_display_to_monitor(m.index as i32);
+                            return;
+                        }
+                    }
+                }
             }
-            let mx = g.tablet_rect.left + ((m.left - vd.left) as f32 - g.origin_x) * g.scale;
-            let my = g.tablet_rect.top + ((m.top - vd.top) as f32 - g.origin_y) * g.scale;
-            let mw = m.width as f32 * g.scale;
-            let mh = m.height as f32 * g.scale;
-            if x >= mx && x <= mx + mw && y >= my && y <= my + mh {
-                self.snap_display_to_monitor(m.index as i32);
-                return;
-            }
         }
+        // Treat rapid second clicks on buttons, toggles, and popovers as regular clicks.
+        self.on_lbutton_down(x, y);
     }
 
     fn on_rbutton_up(&mut self, x: f32, y: f32) {
@@ -9382,6 +9452,9 @@ impl AppUi {
                 self.apply_dwm_theme();
                 self.state.save_config();
             }
+            HitAction::StepZoom(dir) => {
+                self.step_ui_zoom(dir);
+            }
             HitAction::SetAccent(accent) => {
                 {
                     let mut cfg = self.state.config.write();
@@ -9918,16 +9991,54 @@ fn active_preset_index(cfg: &UserConfig, main_rot: u32) -> Option<usize> {
     })
 }
 
+fn sharp_radius(r: f32) -> f32 {
+    if r >= 7.5 {
+        3.5
+    } else if r >= 5.0 {
+        2.5
+    } else if r >= 3.5 {
+        2.0
+    } else {
+        r
+    }
+}
+
+fn draw_section_divider(
+    rt: &ID2D1HwndRenderTarget,
+    left: f32,
+    right: f32,
+    y: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let sy = y.round() + 0.5;
+    unsafe {
+        rt.DrawLine(
+            D2D_POINT_2F { x: left, y: sy },
+            D2D_POINT_2F { x: right, y: sy },
+            brush,
+            1.0,
+            None,
+        );
+    }
+}
+
 fn draw_round_fill(
     rt: &ID2D1HwndRenderTarget,
     rect: D2D_RECT_F,
     r: f32,
     brush: &ID2D1SolidColorBrush,
 ) {
+    let sr = sharp_radius(r);
+    let snapped = D2D_RECT_F {
+        left: rect.left.round(),
+        top: rect.top.round(),
+        right: rect.right.round(),
+        bottom: rect.bottom.round(),
+    };
     let rr = D2D1_ROUNDED_RECT {
-        rect,
-        radiusX: r,
-        radiusY: r,
+        rect: snapped,
+        radiusX: sr,
+        radiusY: sr,
     };
     unsafe { rt.FillRoundedRectangle(&rr, brush) };
 }
@@ -9939,12 +10050,77 @@ fn draw_round_stroke(
     brush: &ID2D1SolidColorBrush,
     w: f32,
 ) {
+    let sr = sharp_radius(r);
+    let snapped = if w <= 1.5 {
+        D2D_RECT_F {
+            left: rect.left.round() + 0.5,
+            top: rect.top.round() + 0.5,
+            right: rect.right.round() - 0.5,
+            bottom: rect.bottom.round() - 0.5,
+        }
+    } else {
+        rect
+    };
     let rr = D2D1_ROUNDED_RECT {
-        rect,
-        radiusX: r,
-        radiusY: r,
+        rect: snapped,
+        radiusX: sr,
+        radiusY: sr,
     };
     unsafe { rt.DrawRoundedRectangle(&rr, brush, w, None) };
+}
+
+fn draw_close_icon(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let x = cx.round() + 0.5;
+    let y = cy.round() + 0.5;
+    let r = 3.2_f32;
+    unsafe {
+        rt.DrawLine(
+            D2D_POINT_2F { x: x - r, y: y - r },
+            D2D_POINT_2F { x: x + r, y: y + r },
+            brush,
+            1.25,
+            None,
+        );
+        rt.DrawLine(
+            D2D_POINT_2F { x: x + r, y: y - r },
+            D2D_POINT_2F { x: x - r, y: y + r },
+            brush,
+            1.25,
+            None,
+        );
+    }
+}
+
+fn draw_plus_icon(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let x = cx.round() + 0.5;
+    let y = cy.round() + 0.5;
+    let r = 3.8_f32;
+    unsafe {
+        rt.DrawLine(
+            D2D_POINT_2F { x: x - r, y },
+            D2D_POINT_2F { x: x + r, y },
+            brush,
+            1.25,
+            None,
+        );
+        rt.DrawLine(
+            D2D_POINT_2F { x, y: y - r },
+            D2D_POINT_2F { x, y: y + r },
+            brush,
+            1.25,
+            None,
+        );
+    }
 }
 
 fn draw_text(
@@ -9967,6 +10143,51 @@ fn draw_text(
     }
 }
 
+fn draw_text_tabular(
+    rt: &ID2D1HwndRenderTarget,
+    dwrite: &IDWriteFactory,
+    typo: Option<&IDWriteTypography>,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+    rect: D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let max_w = (rect.right - rect.left).max(0.0);
+    let max_h = (rect.bottom - rect.top).max(0.0);
+    if let Some(typo) = typo {
+        unsafe {
+            if let Ok(layout) = dwrite.CreateTextLayout(&wide, fmt, max_w, max_h) {
+                let range = DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: wide.len() as u32,
+                };
+                let _ = layout.SetTypography(typo, range);
+                rt.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: rect.left,
+                        y: rect.top,
+                    },
+                    &layout,
+                    brush,
+                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+                return;
+            }
+        }
+    }
+    unsafe {
+        rt.DrawText(
+            &wide,
+            fmt,
+            &rect,
+            brush,
+            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+}
+
 fn draw_toggle(
     rt: &ID2D1HwndRenderTarget,
     r: D2D_RECT_F,
@@ -9977,11 +10198,18 @@ fn draw_toggle(
 ) {
     let h = r.bottom - r.top;
     let rad = h * 0.5;
-    if on {
-        draw_round_fill(rt, r, rad, b_accent);
-    } else {
-        draw_round_fill(rt, r, rad, b_surface);
-        draw_round_stroke(rt, r, rad, b_border, 1.0);
+    let rr = D2D1_ROUNDED_RECT {
+        rect: r,
+        radiusX: rad,
+        radiusY: rad,
+    };
+    unsafe {
+        if on {
+            rt.FillRoundedRectangle(&rr, b_accent);
+        } else {
+            rt.FillRoundedRectangle(&rr, b_surface);
+            rt.DrawRoundedRectangle(&rr, b_border, 1.0, None);
+        }
     }
     let knob_r = (h * 0.5) - 3.0;
     let kx = if on { r.right - rad } else { r.left + rad };
@@ -10218,7 +10446,8 @@ unsafe extern "system" fn wnd_proc(
             }
             let pw = (lparam.0 & 0xFFFF) as u32;
             let ph = ((lparam.0 >> 16) & 0xFFFF) as u32;
-            app.dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            let zoom = app.state.config.read().ui_zoom.clamp(0.75, 1.50);
+            app.dpi = GetDpiForWindow(hwnd).max(96) as f32 * zoom;
             app.width = (pw as f32 * 96.0 / app.dpi).max(1.0);
             app.height = (ph as f32 * 96.0 / app.dpi).max(1.0);
             if let Some(rt) = &app.rt {
@@ -10226,6 +10455,7 @@ unsafe extern "system" fn wnd_proc(
                     width: pw.max(1),
                     height: ph.max(1),
                 });
+                rt.SetDpi(app.dpi, app.dpi);
             }
             app.render();
             LRESULT(0)
@@ -10341,7 +10571,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-            app.on_mouse_wheel(delta);
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            if ctrl {
+                app.step_ui_zoom(if delta > 0 { 1 } else { -1 });
+            } else {
+                app.on_mouse_wheel(delta);
+            }
             LRESULT(0)
         }
         WM_CHAR => {
@@ -10380,6 +10615,13 @@ unsafe extern "system" fn wnd_proc(
                     && !app.adding_repo
                 {
                     app.perform_undo();
+                }
+            } else if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+                match wparam.0 {
+                    0xBB | 0x6B => app.step_ui_zoom(1),  // Ctrl + / Numpad +
+                    0xBD | 0x6D => app.step_ui_zoom(-1), // Ctrl - / Numpad -
+                    0x30 | 0x60 => app.step_ui_zoom(0),  // Ctrl 0 / Numpad 0
+                    _ => {}
                 }
             }
             LRESULT(0)

@@ -320,6 +320,8 @@ pub struct UserConfig {
     pub close_to_tray: bool,
     pub run_at_startup: bool,
     pub auto_check_updates: bool,
+    #[serde(default = "default_ui_zoom")]
+    pub ui_zoom: f32,
     pub theme_mode: ThemeMode,
     pub accent: AccentPreset,
     /// When Some("#rrggbb"), overrides `accent` preset with a custom user swatch.
@@ -376,6 +378,7 @@ impl Default for UserConfig {
             close_to_tray: true,
             run_at_startup: false,
             auto_check_updates: true,
+            ui_zoom: 1.0,
             theme_mode: ThemeMode::PureBlack,
             accent: AccentPreset::None,
             custom_accent: None,
@@ -631,4 +634,8 @@ fn simple_color_name_from_rgb(r: u8, g: u8, b: u8) -> &'static str {
         h if h < 295.0 => "purple",
         _ => "pink",
     }
+}
+
+fn default_ui_zoom() -> f32 {
+    1.0
 }
