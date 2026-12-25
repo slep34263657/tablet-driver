@@ -177,7 +177,7 @@ impl StabilitySnapshot {
     }
 
     pub fn push(&mut self, dt_ms: f32, norm_x: f32, norm_y: f32) {
-        if dt_ms <= 0.05 || dt_ms > 40.0 {
+        if !(dt_ms > 0.05 && dt_ms <= 40.0) || !norm_x.is_finite() || !norm_y.is_finite() {
             return;
         }
         if self.intervals_ms.len() >= 180 {
@@ -456,7 +456,11 @@ impl MappingSnapshot {
             sy_mm,
             inv_sx_mm: if sx_mm > 0.0 { 1.0 / sx_mm } else { 1.0 },
             inv_sy_mm: if sy_mm > 0.0 { 1.0 / sy_mm } else { 1.0 },
-            tip_threshold_raw: (self.tip_threshold * max_pressure as f32).ceil() as u32,
+            tip_threshold_raw: if self.tip_threshold.is_finite() {
+                (self.tip_threshold.clamp(0.0, 1.0) * max_pressure as f32).ceil() as u32
+            } else {
+                max_pressure.saturating_add(1)
+            },
             enable_tip_click: self.enable_tip_click,
             disable_pen_buttons: self.disable_pen_buttons,
             ac_enabled: self.ac_enabled,
@@ -546,6 +550,9 @@ impl FastTransform {
     pub fn raw_to_abs(&self, raw_x: f32, raw_y: f32) -> (i32, i32, bool) {
         let raw_nx = self.a * raw_x + self.b * raw_y + self.tx;
         let raw_ny = self.c * raw_x + self.d * raw_y + self.ty;
+        if !raw_nx.is_finite() || !raw_ny.is_finite() {
+            return (0, 0, false);
+        }
         let in_area = (0.0..=1.0).contains(&raw_nx) && (0.0..=1.0).contains(&raw_ny);
         let nx = raw_nx.clamp(0.0, 1.0);
         let ny = raw_ny.clamp(0.0, 1.0);

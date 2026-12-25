@@ -586,7 +586,7 @@ struct OtdArea {
 
 fn parse_hex_rgb_simple(s: &str) -> Option<(u8, u8, u8)> {
     let h = s.trim().trim_start_matches('#');
-    if h.len() != 6 {
+    if h.len() != 6 || !h.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&h[0..2], 16).ok()?;

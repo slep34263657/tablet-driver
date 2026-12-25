@@ -37,7 +37,10 @@ impl OneEuroFilter {
     /// Filters `(x_mm, y_mm)` in tablet millimeters using actual `dt` in seconds.
     #[inline(always)]
     pub fn filter(&mut self, x: f32, y: f32, dt: f32, min_cutoff: f32, beta: f32) -> (f32, f32) {
-        if !self.initialized || dt <= 0.0 || dt > 0.05 {
+        if !x.is_finite() || !y.is_finite() {
+            return (self.prev_x, self.prev_y);
+        }
+        if !self.initialized || !(dt > 0.0 && dt <= 0.05) {
             self.initialized = true;
             self.prev_x = x;
             self.prev_y = y;
@@ -270,10 +273,13 @@ impl TemporalResampler {
     /// Push a new tablet sample `(t_sec, x, y)` in raw tablet counts.
     #[inline(always)]
     pub fn push(&mut self, t_sec: f64, x: f32, y: f32) {
+        if !t_sec.is_finite() || !x.is_finite() || !y.is_finite() {
+            return;
+        }
         if self.len > 0 {
             let (lt, _, _) = self.get_from_oldest(self.len - 1);
             let dt = t_sec - lt;
-            if dt <= 0.0 || dt > 0.06 {
+            if !(dt > 0.0 && dt <= 0.06) {
                 // Pen lifted or timestamp reset: start a fresh stroke cleanly
                 self.reset();
             } else if dt >= 0.0004 && dt <= 0.03 {
@@ -432,6 +438,9 @@ impl SpikeGuard {
         entry_skip: u8,
         max_jump_mm: f32,
     ) -> Option<(f32, f32)> {
+        if !mm_x.is_finite() || !mm_y.is_finite() || !dt_s.is_finite() {
+            return None;
+        }
         // Detect pen re-entry after being out of hover range (>25 ms gap)
         if self.last_mm.is_none() || dt_s > 0.025 {
             self.last_mm = Some((mm_x, mm_y));
@@ -503,7 +512,10 @@ impl RadialFollowFilter {
         outer_r: f32,
         smoothing: f32,
     ) -> (f32, f32) {
-        if !self.initialized || dt_s <= 0.0 || dt_s > 0.05 {
+        if !mm_x.is_finite() || !mm_y.is_finite() {
+            return (self.cur_x, self.cur_y);
+        }
+        if !self.initialized || !(dt_s > 0.0 && dt_s <= 0.05) {
             self.initialized = true;
             self.cur_x = mm_x;
             self.cur_y = mm_y;
@@ -598,6 +610,9 @@ impl DropGapRescue {
 
     #[inline(always)]
     pub fn push(&mut self, t_sec: f64, x: f32, y: f32) {
+        if !t_sec.is_finite() || !x.is_finite() || !y.is_finite() {
+            return;
+        }
         if self.count > 0 && (t_sec - self.last_t > 0.025 || t_sec <= self.last_t) {
             self.count = 0;
         }
