@@ -197,6 +197,7 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
         let parser = ParserKind::from_otd_name(&tablet.spec.report_parser);
         let mut buf = vec![0u8; tablet.input_len.max(64)];
         let event = unsafe { CreateEventW(None, true, false, None) }.unwrap_or(HANDLE(null_mut()));
+        let pace_timer = create_high_res_timer();
         let mut overlapped = OVERLAPPED::default();
         overlapped.hEvent = event;
 
@@ -299,36 +300,41 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                     let is_pending = read_pending || unsafe { GetLastError() } == ERROR_IO_PENDING;
                     if is_pending {
                         read_pending = true;
-                        let wait_ms = if rs_pacing {
+                        let wait_us: Option<i64> = if rs_pacing {
                             let now = qpc_now();
                             let step_qpc = (qpc_freq_f64 / fast.rs_target_hz.clamp(60, 1000) as f64)
                                 .max(1.0) as i64;
                             if next_rs_tick_qpc <= 0 || now - next_rs_tick_qpc > step_qpc * 4 {
                                 next_rs_tick_qpc = now + step_qpc;
                             }
-                            let rem_ms = (next_rs_tick_qpc - now) as f64 / qpc_freq_f64 * 1000.0;
-                            if rem_ms <= 0.25 {
-                                0u32
+                            let rem_us = (next_rs_tick_qpc - now) as f64 / qpc_freq_f64 * 1_000_000.0;
+                            if rem_us <= 150.0 {
+                                Some(0)
                             } else {
-                                (rem_ms.floor() as u32).clamp(1, 8)
+                                Some((rem_us as i64).clamp(150, 8_000))
                             }
                         } else if dr_armed {
                             let now_sec = qpc_now() as f64 / qpc_freq_f64;
-                            let rem_ms = (drop_rescue.last_t()
+                            let rem_us = (drop_rescue.last_t()
                                 + fast.dr_trigger_ms as f64 * 0.001
                                 - now_sec)
-                                * 1000.0;
-                            if rem_ms <= 0.25 {
-                                0u32
+                                * 1_000_000.0;
+                            if rem_us <= 150.0 {
+                                Some(0)
                             } else {
-                                (rem_ms.ceil() as u32).clamp(1, 4)
+                                Some((rem_us as i64).clamp(150, 4_000))
                             }
                         } else {
-                            200u32
+                            None
                         };
 
-                        let wait = unsafe { WaitForSingleObject(event, wait_ms) };
-                        if wait == WAIT_OBJECT_0 {
+                        let event_ready = match wait_us {
+                            Some(0) => unsafe { WaitForSingleObject(event, 0) == WAIT_OBJECT_0 },
+                            Some(us) => wait_event_or_timer_us(event, pace_timer, us),
+                            None => unsafe { WaitForSingleObject(event, 200) == WAIT_OBJECT_0 },
+                        };
+
+                        if event_ready {
                             read_pending = false;
                             unsafe {
                                 GetOverlappedResult(
@@ -343,8 +349,13 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                             let now = qpc_now();
                             let device_change =
                                 state.rescan_requested.swap(false, Ordering::AcqRel);
+                            // Avoid running SetupDiGetClassDevsW on the TIME_CRITICAL thread while actively
+                            // receiving packets; WM_DEVICECHANGE still triggers immediate disconnect checks.
+                            let is_idle = last_report_qpc == 0
+                                || (now - last_report_qpc) as f64 / qpc_freq_f64 >= 0.25;
                             if device_change
-                                || (now - last_presence_check_qpc) as f64 / qpc_freq_f64 >= 1.0
+                                || (is_idle
+                                    && (now - last_presence_check_qpc) as f64 / qpc_freq_f64 >= 1.0)
                             {
                                 last_presence_check_qpc = now;
                                 if !is_hid_device_path_present(&tablet.device_path) {
@@ -773,6 +784,11 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                 let _ = CloseHandle(event);
             }
         }
+        if pace_timer != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(pace_timer as *mut c_void));
+            }
+        }
         if !state.shutdown.load(Ordering::Relaxed) {
             state.log_event(format!("Disconnected: {}", info.name));
         }
@@ -791,6 +807,70 @@ fn qpc_now() -> i64 {
         let _ = QueryPerformanceCounter(&mut t);
     }
     t
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateWaitableTimerExW(
+        lp_timer_attributes: *const c_void,
+        lp_timer_name: *const u16,
+        dw_flags: u32,
+        dw_desired_access: u32,
+    ) -> isize;
+    fn SetWaitableTimer(
+        h_timer: isize,
+        lp_due_time: *const i64,
+        l_period: i32,
+        pfn_completion_routine: *const c_void,
+        lp_arg_to_completion_routine: *const c_void,
+        f_resume: i32,
+    ) -> i32;
+    fn WaitForMultipleObjects(
+        n_count: u32,
+        lp_handles: *const isize,
+        b_wait_all: i32,
+        dw_milliseconds: u32,
+    ) -> u32;
+}
+
+/// Creates a high-resolution waitable timer (Windows 10 1803+) for sub-ms pacing.
+/// Returns 0 if unsupported, in which case callers fall back to millisecond waits.
+fn create_high_res_timer() -> isize {
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    unsafe {
+        let h = CreateWaitableTimerExW(
+            null(),
+            null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        );
+        if h != 0 {
+            h
+        } else {
+            CreateWaitableTimerExW(null(), null(), 0, TIMER_ALL_ACCESS)
+        }
+    }
+}
+
+/// Waits until either the overlapped HID event signals or `timeout_us` elapses.
+/// Returns `true` if `event` signaled, `false` on timeout.
+#[inline(always)]
+fn wait_event_or_timer_us(event: HANDLE, timer: isize, timeout_us: i64) -> bool {
+    if timer == 0 {
+        let fallback_ms = ((timeout_us + 999) / 1000).clamp(1, 200) as u32;
+        return unsafe { WaitForSingleObject(event, fallback_ms) == WAIT_OBJECT_0 };
+    }
+    // Negative due time = relative interval in 100ns units
+    let due_100ns = -(timeout_us.max(1) * 10);
+    unsafe {
+        if SetWaitableTimer(timer, &due_100ns, 0, null(), null(), 0) == 0 {
+            let fallback_ms = ((timeout_us + 999) / 1000).clamp(1, 200) as u32;
+            return WaitForSingleObject(event, fallback_ms) == WAIT_OBJECT_0;
+        }
+        let handles = [event.0 as isize, timer];
+        WaitForMultipleObjects(2, handles.as_ptr(), 0, 200) == WAIT_OBJECT_0.0
+    }
 }
 
 fn send_init_reports(tablet: &OpenedTablet) {
