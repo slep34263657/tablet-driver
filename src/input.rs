@@ -219,6 +219,7 @@ pub struct MouseInjector {
     last_dx: i32,
     last_dy: i32,
     has_last: bool,
+    last_attach_attempt: Option<std::time::Instant>,
 }
 
 impl MouseInjector {
@@ -229,6 +230,7 @@ impl MouseInjector {
             last_dx: 0,
             last_dy: 0,
             has_last: false,
+            last_attach_attempt: None,
         }
     }
 
@@ -281,9 +283,7 @@ impl MouseInjector {
             },
         };
 
-        unsafe {
-            SendInput(&[input], size_of::<INPUT>() as i32);
-        }
+        self.send_mouse_input(input);
     }
 
     #[inline(always)]
@@ -314,8 +314,58 @@ impl MouseInjector {
                 },
             },
         };
+        self.send_mouse_input(input);
+    }
+
+    #[inline(always)]
+    fn send_mouse_input(&mut self, input: INPUT) {
         unsafe {
-            SendInput(&[input], size_of::<INPUT>() as i32);
+            if SendInput(&[input], size_of::<INPUT>() as i32) == 0 {
+                self.retry_after_desktop_attach(input);
+            }
         }
+    }
+
+    /// Re-attaches at most every 200 ms so persistent UIPI blocks over elevated
+    /// windows never hot-loop OpenInputDesktop/SetThreadDesktop at 1000Hz+.
+    #[cold]
+    fn retry_after_desktop_attach(&mut self, input: INPUT) {
+        let now = std::time::Instant::now();
+        if let Some(prev) = self.last_attach_attempt {
+            if now.duration_since(prev) < std::time::Duration::from_millis(200) {
+                return;
+            }
+        }
+        self.last_attach_attempt = Some(now);
+        if ensure_input_desktop_attached() {
+            unsafe {
+                let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+            }
+        }
+    }
+}
+
+/// Re-attaches the calling thread to the active input desktop so SendInput
+/// recovers after UAC prompts, lock screens, or desktop switches.
+/// Returns `true` only when the thread desktop was successfully updated.
+#[cold]
+fn ensure_input_desktop_attached() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
+        fn SetThreadDesktop(h_desktop: isize) -> i32;
+        fn CloseDesktop(h_desktop: isize) -> i32;
+    }
+
+    // DESKTOP_READOBJECTS (0x0001) | DESKTOP_WRITEOBJECTS (0x0080) | DESKTOP_SWITCHDESKTOP (0x0100)
+    const DESKTOP_ATTACH_ACCESS: u32 = 0x0181;
+    unsafe {
+        let h_desk = OpenInputDesktop(0, 0, DESKTOP_ATTACH_ACCESS);
+        if h_desk == 0 {
+            return false;
+        }
+        let ok = SetThreadDesktop(h_desk) != 0;
+        let _ = CloseDesktop(h_desk);
+        ok
     }
 }
