@@ -354,7 +354,7 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                             if rs_pacing {
                                 // Emit resampled cursor position on exact QPC tick cadence
                                 if last_rs_pkt_qpc > 0
-                                    && (now - last_rs_pkt_qpc) as f64 / qpc_freq_f64 > 0.06
+                                    && (now - last_rs_pkt_qpc) as f64 / qpc_freq_f64 > 0.025
                                 {
                                     resampler.reset();
                                     next_rs_tick_qpc = 0;
