@@ -80,15 +80,63 @@ pub fn check_latest_release() -> Result<Option<UpdateInfo>, String> {
         .ok_or_else(|| "Release has no zip asset".to_string())?;
 
     let version = rel.tag_name.trim_start_matches(['v', 'V']).to_string();
+    if !is_allowed_download_url(&asset.browser_download_url) {
+        return Err("Release asset URL is not an allowed HTTPS GitHub URL".to_string());
+    }
     Ok(Some(UpdateInfo {
         version,
         download_url: asset.browser_download_url.clone(),
     }))
 }
 
+fn is_allowed_download_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let (host, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, p),
+        None => return false,
+    };
+    if host.eq_ignore_ascii_case("github.com") {
+        path.starts_with("slep34263657/tablet-driver/releases/download/")
+    } else {
+        host.eq_ignore_ascii_case("objects.githubusercontent.com")
+    }
+}
+
+fn create_unique_update_dir() -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = std::env::temp_dir();
+    for attempt in 0..8u32 {
+        let dir = base.join(format!("tablet-driver-update-{}-{}-{}", pid, nanos, attempt));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Temp dir error: {}", e)),
+        }
+    }
+    Err("Failed to create unique temp directory".to_string())
+}
+
+fn escape_cmd_path(path: &Path) -> Result<String, String> {
+    let s = path.to_string_lossy();
+    if s.contains(['"', '\r', '\n', '\0']) {
+        return Err("Path contains unsupported characters for updater script".to_string());
+    }
+    Ok(s.replace('%', "%%"))
+}
+
 /// Downloads the release zip, stages files in %TEMP%, and launches a detached swap script.
 /// Caller should exit immediately after receiving Ok(()).
 pub fn download_and_apply_update(info: &UpdateInfo) -> Result<(), String> {
+    if !is_allowed_download_url(&info.download_url) {
+        return Err("Blocked update download URL".to_string());
+    }
+
     let exe_path = std::env::current_exe().map_err(|e| format!("exe path: {}", e))?;
     let install_dir = exe_path
         .parent()
@@ -105,15 +153,24 @@ pub fn download_and_apply_update(info: &UpdateInfo) -> Result<(), String> {
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Read failed: {}", e))?;
 
-    let tmp_root = std::env::temp_dir().join("tablet-driver-update");
+    let tmp_root = create_unique_update_dir()?;
     let stage_dir = tmp_root.join("stage");
-    let _ = fs::remove_dir_all(&tmp_root);
-    fs::create_dir_all(&stage_dir).map_err(|e| format!("Temp dir error: {}", e))?;
+    fs::create_dir(&stage_dir).map_err(|e| format!("Temp dir error: {}", e))?;
+
+    const MAX_ZIP_ENTRIES: usize = 2048;
+    const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
     let mut archive =
         zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("Invalid zip: {}", e))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        let _ = fs::remove_dir_all(&tmp_root);
+        return Err("Update archive has too many entries".to_string());
+    }
+
+    let mut total_bytes = 0u64;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| format!("Zip entry: {}", e))?;
+        let entry = archive.by_index(i).map_err(|e| format!("Zip entry: {}", e))?;
         let Some(rel) = entry.enclosed_name() else {
             continue;
         };
@@ -124,16 +181,35 @@ pub fn download_and_apply_update(info: &UpdateInfo) -> Result<(), String> {
             if let Some(parent) = out_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
+            let remaining = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
+            let limit = MAX_ENTRY_BYTES.min(remaining);
+            if limit == 0 {
+                let _ = fs::remove_dir_all(&tmp_root);
+                return Err("Update archive exceeds extraction size limit".to_string());
+            }
             let mut out_file =
                 fs::File::create(&out_path).map_err(|e| format!("Extract create: {}", e))?;
-            std::io::copy(&mut entry, &mut out_file)
+            let copied = std::io::copy(&mut entry.take(limit + 1), &mut out_file)
                 .map_err(|e| format!("Extract copy: {}", e))?;
+            if copied > limit {
+                let _ = fs::remove_dir_all(&tmp_root);
+                return Err("Update archive exceeds extraction size limit".to_string());
+            }
+            total_bytes = total_bytes.saturating_add(copied);
         }
     }
 
     let staged_exe = find_staged_exe(&stage_dir)
         .ok_or_else(|| "Update archive missing tablet-driver.exe".to_string())?;
     let staged_root = staged_exe.parent().unwrap_or(&stage_dir);
+
+    let staged_exe_s = escape_cmd_path(&staged_exe)?;
+    let exe_dst_s = escape_cmd_path(&exe_path)?;
+    let staged_bridge_s = escape_cmd_path(&staged_root.join("bridge"))?;
+    let dst_bridge_s = escape_cmd_path(&install_dir.join("bridge"))?;
+    let staged_configs_s = escape_cmd_path(&staged_root.join("configs"))?;
+    let dst_configs_s = escape_cmd_path(&install_dir.join("configs"))?;
+    let tmp_root_s = escape_cmd_path(&tmp_root)?;
 
     let script_path = tmp_root.join("apply.cmd");
     let pid = std::process::id();
@@ -152,13 +228,13 @@ pub fn download_and_apply_update(info: &UpdateInfo) -> Result<(), String> {
          start \"\" \"{exe_dst}\"\r\n\
          rmdir /S /Q \"{tmp_root}\" >NUL 2>&1\r\n",
         pid = pid,
-        staged_exe = staged_exe.display(),
-        exe_dst = exe_path.display(),
-        staged_bridge = staged_root.join("bridge").display(),
-        dst_bridge = install_dir.join("bridge").display(),
-        staged_configs = staged_root.join("configs").display(),
-        dst_configs = install_dir.join("configs").display(),
-        tmp_root = tmp_root.display(),
+        staged_exe = staged_exe_s,
+        exe_dst = exe_dst_s,
+        staged_bridge = staged_bridge_s,
+        dst_bridge = dst_bridge_s,
+        staged_configs = staged_configs_s,
+        dst_configs = dst_configs_s,
+        tmp_root = tmp_root_s,
     );
     fs::write(&script_path, script).map_err(|e| format!("Script write: {}", e))?;
 
