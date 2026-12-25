@@ -80,7 +80,9 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
     // 2) Request 0.5 ms kernel timer resolution (ntdll!NtSetTimerResolution) + timeBeginPeriod(1)
     // 3) Pin soft ideal processor away from Core 0 (keeps hot 80-byte transform in L1 cache)
     // 4) Request minimum working set in RAM to prevent paging hitches
-    // 5) Elevate thread to TIME_CRITICAL + MMCSS "Games"
+    // 5) Elevate thread to TIME_CRITICAL + MMCSS "Pro Audio"
+    let mut nt_set_timer: Option<unsafe extern "system" fn(u32, u8, *mut u32) -> i32> = None;
+    let mut timer_res_active = false;
     unsafe {
         let throttling = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -99,12 +101,12 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
         let ntdll_w: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
         if let Ok(hntdll) = GetModuleHandleW(PCWSTR(ntdll_w.as_ptr())) {
             if let Some(proc) = GetProcAddress(hntdll, PCSTR(b"NtSetTimerResolution\0".as_ptr())) {
-                let nt_set_timer: unsafe extern "system" fn(u32, u8, *mut u32) -> i32 =
+                let f: unsafe extern "system" fn(u32, u8, *mut u32) -> i32 =
                     std::mem::transmute(proc);
-                let mut current_res = 0u32;
-                let _ = nt_set_timer(5000, 1, &mut current_res);
+                nt_set_timer = Some(f);
             }
         }
+        set_timer_res(nt_set_timer, &mut timer_res_active, true);
         timeBeginPeriod(1);
 
         // Keep minimum working set resident in RAM (QUOTA_LIMITS_HARDWS_MIN_ENABLE = 0x1)
@@ -126,8 +128,8 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
 
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let mut task_idx = 0u32;
-        let games: Vec<u16> = "Games\0".encode_utf16().collect();
-        let _ = AvSetMmThreadCharacteristicsW(PCWSTR(games.as_ptr()), &mut task_idx);
+        let pro_audio: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+        let _ = AvSetMmThreadCharacteristicsW(PCWSTR(pro_audio.as_ptr()), &mut task_idx);
     }
 
     let mut qpc_freq = 1i64;
@@ -135,6 +137,7 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
         let _ = QueryPerformanceFrequency(&mut qpc_freq);
     }
     let qpc_freq_f64 = qpc_freq.max(1) as f64;
+    let mut last_activity_qpc = qpc_now();
 
     let mut injector = MouseInjector::new();
 
@@ -148,6 +151,9 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                 *state.connected_tablet.write() = None;
             }
             injector.release_all();
+            if timer_res_active && (qpc_now() - last_activity_qpc) as f64 / qpc_freq_f64 >= 3.0 {
+                set_timer_res(nt_set_timer, &mut timer_res_active, false);
+            }
             // Sleep briefly until hotplug or periodic poll
             for _ in 0..10 {
                 if state.shutdown.load(Ordering::Relaxed)
@@ -403,6 +409,11 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                                 spike_guard.reset();
                                 radial_follow.reset();
                             }
+                            if timer_res_active
+                                && (now - last_activity_qpc) as f64 / qpc_freq_f64 >= 3.0
+                            {
+                                set_timer_res(nt_set_timer, &mut timer_res_active, false);
+                            }
                             continue;
                         }
                     } else {
@@ -451,6 +462,10 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                     hover_distance,
                     ..
                 } => {
+                    last_activity_qpc = if t0 != 0 { t0 } else { qpc_now() };
+                    if !timer_res_active {
+                        set_timer_res(nt_set_timer, &mut timer_res_active, true);
+                    }
                     let raw_mm_x = x * fast.sx_mm;
                     let raw_mm_y = y * fast.sy_mm;
 
@@ -781,6 +796,25 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
         state.pen_in_range.store(false, Ordering::Release);
         state.polling_hz_x10.store(0, Ordering::Release);
         *state.connected_tablet.write() = None;
+    }
+    set_timer_res(nt_set_timer, &mut timer_res_active, false);
+}
+
+#[inline(always)]
+fn set_timer_res(
+    nt_set_timer: Option<unsafe extern "system" fn(u32, u8, *mut u32) -> i32>,
+    active: &mut bool,
+    enable: bool,
+) {
+    if *active == enable {
+        return;
+    }
+    if let Some(f) = nt_set_timer {
+        let mut current_res = 0u32;
+        let status = unsafe { f(5000, enable as u8, &mut current_res) };
+        if status >= 0 {
+            *active = enable;
+        }
     }
 }
 
