@@ -755,6 +755,16 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
                 ParsedReport::OutOfRange => {
                     injector.release_all();
                     one_euro.reset();
+                    resampler.reset();
+                    drop_rescue.reset();
+                    spike_guard.reset();
+                    radial_follow.reset();
+                    rs_want_left = false;
+                    rs_want_right = false;
+                    next_rs_tick_qpc = 0;
+                    last_rs_pkt_qpc = 0;
+                    last_sg_qpc = 0;
+                    last_rf_qpc = 0;
                     last_filter_qpc = 0;
                     last_diag_qpc = 0;
                     last_alert_pkt_qpc = 0;
@@ -768,6 +778,17 @@ fn run_hid_loop(state: Arc<SharedState>, db: Arc<TabletDatabase>) {
             }
         }
 
+        if read_pending {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CancelIoEx(h_file: *mut c_void, lp_overlapped: *const OVERLAPPED) -> i32;
+            }
+            unsafe {
+                let _ = CancelIoEx(tablet.handle.0, &overlapped);
+                let mut drained = 0u32;
+                let _ = GetOverlappedResult(tablet.handle, &overlapped, &mut drained, true);
+            }
+        }
         if !event.is_invalid() {
             unsafe {
                 let _ = CloseHandle(event);
@@ -857,11 +878,11 @@ fn is_hid_device_path_present(device_path: &str) -> bool {
                 Some(&mut required_size),
                 None,
             );
-            if required_size == 0 {
+            if (required_size as usize) < size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() {
                 continue;
             }
 
-            let mut detail_buf = vec![0u8; required_size as usize];
+            let mut detail_buf = vec![0u32; (required_size as usize).div_ceil(4)];
             let detail_ptr = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
             if SetupDiGetDeviceInterfaceDetailW(
@@ -878,8 +899,10 @@ fn is_hid_device_path_present(device_path: &str) -> bool {
             }
 
             let path_ptr = &(*detail_ptr).DevicePath[0] as *const u16;
+            let header_size = (path_ptr as usize).saturating_sub(detail_ptr as usize);
+            let max_chars = (required_size as usize).saturating_sub(header_size) / 2;
             let mut path_len = 0usize;
-            while *path_ptr.add(path_len) != 0 {
+            while path_len < max_chars && *path_ptr.add(path_len) != 0 {
                 path_len += 1;
             }
             if path_len == 0 {
@@ -928,11 +951,11 @@ fn find_and_open_tablet(db: &TabletDatabase) -> Option<OpenedTablet> {
                 Some(&mut required_size),
                 None,
             );
-            if required_size == 0 {
+            if (required_size as usize) < size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() {
                 continue;
             }
 
-            let mut detail_buf = vec![0u8; required_size as usize];
+            let mut detail_buf = vec![0u32; (required_size as usize).div_ceil(4)];
             let detail_ptr = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
 
@@ -950,9 +973,14 @@ fn find_and_open_tablet(db: &TabletDatabase) -> Option<OpenedTablet> {
             }
 
             let path_ptr = &(*detail_ptr).DevicePath[0] as *const u16;
+            let header_size = (path_ptr as usize).saturating_sub(detail_ptr as usize);
+            let max_chars = (required_size as usize).saturating_sub(header_size) / 2;
             let mut path_len = 0usize;
-            while *path_ptr.add(path_len) != 0 {
+            while path_len < max_chars && *path_ptr.add(path_len) != 0 {
                 path_len += 1;
+            }
+            if path_len == 0 {
+                continue;
             }
             let device_path =
                 String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, path_len));
