@@ -18,15 +18,20 @@ pub struct OverlaySource {
     pub mapped: bool,
 }
 
+struct ServerHandle {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<thread::JoinHandle<()>>,
+    broadcast_thread: Option<thread::JoinHandle<()>>,
+}
+
 /// Lock-free 1000Hz-safe hub for the built-in OBS Tablet Overlay.
 /// Adds ~1 ns when idle (no OBS connected) and ~5 ns when streaming.
 pub struct OverlayHub {
     ring: Box<[AtomicU64; RING_SIZE]>,
     head: AtomicUsize,
     client_count: AtomicUsize,
-    running: AtomicBool,
-    stop_flag: AtomicBool,
-    active_port: Mutex<u16>,
+    server: Mutex<Option<ServerHandle>>,
     config: Mutex<OverlayConfig>,
     source: Mutex<OverlaySource>,
     clients: Mutex<Vec<TcpStream>>,
@@ -46,9 +51,7 @@ impl OverlayHub {
             ring,
             head: AtomicUsize::new(0),
             client_count: AtomicUsize::new(0),
-            running: AtomicBool::new(false),
-            stop_flag: AtomicBool::new(false),
-            active_port: Mutex::new(0),
+            server: Mutex::new(None),
             config: Mutex::new(initial_cfg),
             source: Mutex::new(OverlaySource {
                 width_mm: 152.0,
@@ -82,45 +85,56 @@ impl OverlayHub {
         *self.config.lock() = cfg;
         *self.source.lock() = src;
 
-        let cur_port = *self.active_port.lock();
+        let mut server = self.server.lock();
         if want_run {
-            if !self.running.load(Ordering::Acquire) || cur_port != want_port {
-                self.stop_server();
-                self.start_server(want_port);
+            let need_restart = match server.as_ref() {
+                Some(h) => h.port != want_port,
+                None => true,
+            };
+            if need_restart {
+                self.stop_server_locked(&mut server);
+                *server = self.start_server_locked(want_port);
             }
-        } else if self.running.load(Ordering::Acquire) {
-            self.stop_server();
+        } else if server.is_some() {
+            self.stop_server_locked(&mut server);
         }
     }
 
-    fn stop_server(&self) {
-        self.stop_flag.store(true, Ordering::Release);
-        let port = *self.active_port.lock();
-        if port > 0 {
-            let _ = TcpStream::connect(("127.0.0.1", port));
-        }
-        let mut cl = self.clients.lock();
-        cl.clear();
-        self.client_count.store(0, Ordering::Release);
-        self.running.store(false, Ordering::Release);
-        *self.active_port.lock() = 0;
-    }
-
-    fn start_server(self: &Arc<Self>, port: u16) {
-        let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) else {
+    fn stop_server_locked(&self, server: &mut Option<ServerHandle>) {
+        let Some(mut handle) = server.take() else {
             return;
         };
+        handle.stop.store(true, Ordering::Release);
+        if handle.port > 0 {
+            let _ = TcpStream::connect(("127.0.0.1", handle.port));
+        }
+        {
+            let mut cl = self.clients.lock();
+            cl.clear();
+            self.client_count.store(0, Ordering::Release);
+        }
+        if let Some(t) = handle.accept_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = handle.broadcast_thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    fn start_server_locked(self: &Arc<Self>, port: u16) -> Option<ServerHandle> {
+        let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) else {
+            return None;
+        };
         let _ = listener.set_nonblocking(false);
-        self.stop_flag.store(false, Ordering::Release);
-        self.running.store(true, Ordering::Release);
-        *self.active_port.lock() = port;
+        let stop = Arc::new(AtomicBool::new(false));
 
         let hub_acc = Arc::clone(self);
-        thread::Builder::new()
+        let stop_acc = Arc::clone(&stop);
+        let accept_thread = thread::Builder::new()
             .name("overlay-http".into())
             .spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    if hub_acc.stop_flag.load(Ordering::Acquire) {
+                    if stop_acc.load(Ordering::Acquire) {
                         break;
                     }
                     let hub_req = Arc::clone(&hub_acc);
@@ -130,10 +144,18 @@ impl OverlayHub {
             .ok();
 
         let hub_bc = Arc::clone(self);
-        thread::Builder::new()
+        let stop_bc = Arc::clone(&stop);
+        let broadcast_thread = thread::Builder::new()
             .name("overlay-ws".into())
-            .spawn(move || broadcast_loop(hub_bc))
+            .spawn(move || broadcast_loop(hub_bc, stop_bc))
             .ok();
+
+        Some(ServerHandle {
+            port,
+            stop,
+            accept_thread,
+            broadcast_thread,
+        })
     }
 
     fn config_json(&self) -> String {
@@ -243,12 +265,12 @@ fn handle_connection(hub: Arc<OverlayHub>, mut stream: TcpStream) {
     let _ = stream.write_all(&body);
 }
 
-fn broadcast_loop(hub: Arc<OverlayHub>) {
+fn broadcast_loop(hub: Arc<OverlayHub>, stop: Arc<AtomicBool>) {
     let mut tail = hub.head.load(Ordering::Acquire);
     let mut payload = String::with_capacity(4096);
     let mut frame = Vec::with_capacity(4120);
 
-    while !hub.stop_flag.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) {
         if !hub.has_clients() {
             thread::sleep(Duration::from_millis(200));
             tail = hub.head.load(Ordering::Acquire);
